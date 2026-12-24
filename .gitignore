@@ -1,0 +1,12 @@
+node_modules/
+dist/
+public/models/
+public/wasm/
+public/sample.*
+.DS_Store
+*.mp4
+*.mov
+*.csv
+*.webm
+.env*
+__pycache__/
