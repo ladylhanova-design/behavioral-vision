@@ -8,13 +8,13 @@ export const streamRules = {
   mouth: [1.5, 0.3],
 };
 export const kinds = {
-  burst: ["Всплеск движения", "#0c9485"],
-  reach: ["Взмах рядом с человеком", "#de5427"],
-  drop: ["Резкое снижение корпуса", "#da3459"],
+  burst: ["Всплеск двигательной активности", "#0c9485"],
+  reach: ["Взмах руки рядом с другим человеком", "#de5427"],
+  drop: ["Быстрое опускание корпуса", "#da3459"],
   still: ["Неподвижность в наклоне", "#7947cc"],
   bend: ["Длительный наклон", "#1673d1"],
-  closed: ["Долгое закрытие глаз", "#7854d6"],
-  mouth: ["Рот долго открыт", "#007e86"],
+  closed: ["Продолжительное прикрытие век", "#7854d6"],
+  mouth: ["Возможная зевота", "#007e86"],
   phone: ["Телефон у руки", "#365dfa"],
   gesture: ["Рука у лица", "#7a50da"],
   fall: ["Возможное падение", "#d83958"],
@@ -99,7 +99,10 @@ export function signals(p, boxes, cls, minScore) {
 export class Session {
   constructor(config) {
     this.config = config;
-    if (config.bridge !== false && (!config.scene || config.scene === "solo"))
+    if (
+      config.bridge !== false &&
+      (!config.scene || ["solo", "all"].includes(config.scene))
+    )
       Object.defineProperty(this, "baseline", {
         value: new Session({ ...config, bridge: false }),
       });
@@ -109,53 +112,75 @@ export class Session {
     this.time = 0;
     this.samples = 0;
     this.seen = 0;
+    this.observed = 0;
     this.intervals = [];
     this.paired = 0;
+    this.postureTime = 0;
     this.closedTime = 0;
+    this.faceTime = 0;
+    this.singleTime = 0;
     this.hits = {};
   }
-  step(t, found, person, pair = false) {
+  step(
+    t,
+    found,
+    person,
+    pair = false,
+    face = this.config.scene === "desk" && person,
+    single = person && !pair,
+    multiple = pair,
+  ) {
     if (t < this.time) return;
     if (this.baseline) {
-      this.baseline.step(t, found, person);
+      this.baseline.step(t, found, person, pair, face, single, multiple);
       this.baseCount = this.baseline.events.filter(
         (e) => e.k === "phone",
       ).length;
     }
     const dt = t - this.time;
-    if (
+    const visible =
       dt <= (this.config.scene === "desk" ? 0.3 : 0.35) &&
       this.wasSeen &&
-      person
-    )
-      this.seen += dt;
-    if (dt <= 0.35 && pair && this.wasPair) this.paired += dt;
-    if (dt <= 0.3 && this.wasClosed && found.closed) this.closedTime += dt;
-    if (this.config.scene === "desk" || this.config.scene === "site") {
-      const usable =
-        dt <= (this.config.scene === "desk" ? 0.3 : 0.35) &&
-        this.wasSeen &&
-        person;
+      person;
+    const two = dt <= 0.35 && pair && this.wasPair;
+    const one = dt <= 0.35 && single && this.wasSingle;
+    const calibrated = dt <= 0.3 && face && this.wasFace;
+    const narrowed = calibrated && this.wasClosed && found.closed;
+    if (visible || one || calibrated) this.observed += dt;
+    if (visible) this.seen += dt;
+    if (two) this.paired += dt;
+    if (visible && !this.wasMultiple && !multiple) this.postureTime += dt;
+    this.wasMultiple = multiple;
+    if (one) this.singleTime += dt;
+    if (calibrated) this.faceTime += dt;
+    if (narrowed) this.closedTime += dt;
+    if (["all", "desk", "site"].includes(this.config.scene)) {
       for (let x = this.time; x < t;) {
         const idx = Math.floor(x / 30),
-          end = Math.min(t, (idx + 1) * 30);
+          end = Math.min(t, (idx + 1) * 30),
+          length = end - x;
         const row = (this.intervals[idx] ??= {
           start: idx * 30,
           seen: 0,
           paired: 0,
+          face: 0,
           closed: 0,
         });
-        if (usable) {
-          row.seen += end - x;
-          if (this.wasPair && pair) row.paired += end - x;
-          if (this.wasClosed && found.closed) row.closed += end - x;
-        }
+        if (visible) row.seen += length;
+        if (two) row.paired += length;
+        if (calibrated) row.face += length;
+        if (narrowed) row.closed += length;
         x = end;
       }
     }
     this.wasSeen = person;
     this.wasPair = pair;
+    this.wasSingle = single;
+    this.wasFace = face;
     this.wasClosed = !!found.closed;
+    if (multiple)
+      for (const k of Object.keys(this.pending))
+        if (!streamRules[k]) delete this.pending[k];
     this.time = t;
     this.samples++;
     for (const [k, s] of Object.entries(this.pending)) {
@@ -293,12 +318,46 @@ export function periods(s) {
     return {
       ...row,
       end,
-      share: row.seen >= 10 ? row.closed / row.seen : null,
+      share:
+        (row.face ?? row.seen) >= 10
+          ? row.closed / (row.face ?? row.seen)
+          : null,
+      closures: events.filter((e) => e.k === "closed").length,
+      yawns: events.filter((e) => e.k === "mouth").length,
       events: events.length,
     };
   });
 }
 export function csvPeriods(s) {
+  if (s.config.scene === "all") {
+    const rows = [
+      [
+        "Начало, с",
+        "Конец, с",
+        "Видимость позы, с",
+        "Две позы, с",
+        "Мимика после калибровки, с",
+        "Прикрытие век, с",
+        "Доля времени с прикрытыми веками, %",
+        "Длительное прикрытие век, эпизоды",
+        "Возможная зевота, эпизоды",
+        "Всего сигналов без отклонённых",
+      ],
+      ...periods(s).map((r) => [
+        r.start,
+        r.end.toFixed(2),
+        r.seen.toFixed(2),
+        r.paired.toFixed(2),
+        r.face.toFixed(2),
+        r.face ? r.closed.toFixed(2) : "",
+        r.share == null ? "" : (r.share * 100).toFixed(1),
+        r.face ? r.closures : "",
+        r.face ? r.yawns : "",
+        r.events,
+      ]),
+    ];
+    return "\uFEFF" + rows.map((row) => row.join(";")).join("\r\n");
+  }
   const desk = s.config.scene === "desk";
   const rows = [
     [

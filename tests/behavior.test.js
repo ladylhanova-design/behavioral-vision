@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeDesk, makeSite, makeMotion } from "../src/behavior.js";
-import { Session, periods, csvPeriods, csv } from "../src/core.js";
+import {
+  cameraState,
+  groups,
+  makeDesk,
+  makeSite,
+  makeMotion,
+} from "../src/behavior.js";
+import { Session, periods, csvPeriods, csv, kinds } from "../src/core.js";
 function pose(x, y = 100, degrees = 0) {
   const p = Array.from({ length: 17 }, () => ({ x, y, q: 1 }));
   for (const i of [11, 12])
@@ -81,9 +87,7 @@ test("calibration, interrupted blink, prolonged bilateral narrowing and mouth op
     s = new Session({ scene: "desk" });
   for (let i = 0; i <= 80; i++) {
     const a = desk(
-      i === 27
-        ? [face(), face()]
-        : [face(i > 21 && i < 42 ? 2 : 8, i > 55 ? 22 : 4)],
+      i === 27 ? [] : [face(i > 21 && i < 42 ? 2 : 8, i > 55 ? 22 : 4)],
       i / 10,
       500,
       500,
@@ -113,4 +117,50 @@ test("measurement gaps and period boundary are counted once", () => {
   assert.equal(a[0].closed, 1);
   assert.equal(a[1].share, null);
   assert.match(csvPeriods(s), /30;35.00;1.10;1.10;;0/);
+});
+test("every event is accessible through one filter", () => {
+  assert.deepEqual(
+    groups.flatMap((g) => g.keys).sort(),
+    Object.keys(kinds).sort(),
+  );
+});
+test("two people interrupt face calibration and single-person tracking", () => {
+  const desk = makeDesk();
+  for (let i = 0; i < 22; i++) desk([face()], i / 10, 500, 500);
+  assert.equal(desk([face()], 2.2, 500, 500).person, true);
+  assert.equal(desk([face(), face()], 2.3, 500, 500).person, false);
+  assert.equal(desk([face()], 2.4, 500, 500).person, false);
+  assert.equal(cameraState([pose(5), pose(150)], [face()]).faceInput.length, 0);
+  assert.equal(cameraState([pose(5)], [face(), face()]).postureInput.length, 0);
+  assert.equal(cameraState([pose(10)], [face()]).multiple, false);
+  const s = new Session({ scene: "all", dwell: 0.3, gap: 1.6 });
+  for (let i = 0; i < 21; i++)
+    s.step(i / 10, i === 10 ? {} : { phone: { score: 0.8 } }, true, i === 10);
+  assert.equal(s.events.length, 2);
+});
+test("observability overlaps without double counting, face share ignores pose-only views", () => {
+  const s = new Session({ scene: "all", dwell: 0.3, gap: 1.6 });
+  for (let i = 0; i <= 600; i++) {
+    const valid = i <= 120;
+    const found = {
+      ...(i <= 20 && { closed: { why: "eye" } }),
+      ...(i >= 40 && i <= 58 && { mouth: { why: "yawn" } }),
+      ...(i >= 300 && i <= 326 && { bend: { why: "posture" } }),
+    };
+    s.step(i / 10, found, true, i >= 140 && i < 190, valid);
+  }
+  assert.equal(s.observed, 60);
+  assert.equal(s.seen, 60);
+  assert.equal(s.faceTime, 12);
+  assert.equal(s.closedTime, 2);
+  const rows = periods(s);
+  assert.equal(rows[0].share, 2 / 12);
+  assert.equal(rows[0].closures, 1);
+  assert.equal(rows[0].yawns, 1);
+  assert.equal(rows[1].share, null);
+  assert.equal(rows[1].events, 1);
+  assert.match(csvPeriods(s), /12.00;2.00;16.7;1;1;2/);
+  s.events[1].status = "rejected";
+  assert.equal(periods(s)[0].yawns, 0);
+  assert.equal(periods(s)[0].events, 1);
 });

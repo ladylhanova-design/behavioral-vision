@@ -1,43 +1,60 @@
 import { distance as dist, mid } from "./core.js";
-export const scenarios = {
-  site: {
-    name: "Площадка",
-    sub: "Движения и взаимодействие",
-    title: "Наблюдение за площадкой",
-    hint: "Неподвижная камера. В кадре один или два человека в полный рост.",
-    model: "Pose Landmarker",
-    keys: ["reach", "burst", "drop", "still", "bend"],
-    note: "Проверьте, что происходило до и после сигнала. Быстрый взмах рядом с коллегой бывает при передаче инструмента, оказании помощи или конфликте. По двумерным точкам нельзя подтвердить физический контакт.",
-  },
-  desk: {
-    name: "Операторная",
-    sub: "Закрытие глаз и раскрытие рта",
-    title: "Крупный план оператора",
-    hint: "Один доброволец анфас. Первые две секунды смотрите прямо, глаза открыты.",
-    model: "Face Landmarker",
+// Groups are filters on the same timeline. Older archives retain their original scope.
+export const groups = [
+  {
+    id: "attention",
+    title: "Признаки возможной сонливости",
+    hint: "Движения век и признаки зевоты",
     keys: ["closed", "mouth"],
-    note: "Система измеряет длительность закрытия глаз и раскрытия рта. Разговор, смех, блики на очках и взгляд вниз могут менять результат. По одному признаку нельзя установить утомление или сонливость.",
   },
-  solo: {
-    name: "Один участник",
-    sub: "Жесты, телефон и походка",
-    title: "Анализ жестов",
-    hint: "Плечи, кисти и корпус должны быть в кадре.",
-    model: "MoveNet Thunder",
-    keys: [
-      "phone",
-      "gesture",
-      "fall",
-      "drink",
-      "eat",
-      "force",
-      "motion",
-      "posePhone",
-    ],
-    note: "Оценки LSTM экспериментальны. Подтверждайте события по исходной видеозаписи.",
+  {
+    id: "posture",
+    title: "Изменения позы",
+    hint: "Наклоны, неподвижность и падения",
+    keys: ["drop", "still", "bend", "fall"],
   },
+  {
+    id: "activity",
+    title: "Двигательная активность",
+    hint: "Резкие движения и жестикуляция",
+    keys: ["burst", "force", "motion"],
+  },
+  {
+    id: "interaction",
+    title: "Взаимодействие людей",
+    hint: "Движения рук вблизи другого человека",
+    keys: ["reach"],
+  },
+  {
+    id: "actions",
+    title: "Повседневные действия",
+    hint: "Телефон, жесты у лица и приём пищи",
+    keys: ["phone", "gesture", "drink", "eat", "posePhone"],
+  },
+];
+export const scopes = {
+  all: groups.flatMap((g) => g.keys),
+  desk: ["closed", "mouth"],
+  site: ["reach", "burst", "drop", "still", "bend"],
+  solo: [
+    "phone",
+    "gesture",
+    "fall",
+    "drink",
+    "eat",
+    "force",
+    "motion",
+    "posePhone",
+  ],
 };
-
+export function cameraState(poses, faces) {
+  const multiple = poses.length > 1 || faces.length > 1;
+  return {
+    multiple,
+    faceInput: multiple ? [] : faces,
+    postureInput: faces.length > 1 && poses.length < 2 ? [] : poses,
+  };
+}
 export function posePoints(a, w, h) {
   return [0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28].map(
     (j) => ({ x: a[j].x * w, y: a[j].y * h, q: a[j].visibility }),
@@ -181,12 +198,14 @@ export function makeSite() {
 }
 // All ratios use image pixels. No image, facial geometry or reference value is archived.
 export function makeDesk() {
-  let samples = [],
+  let lastUsable = -Infinity,
+    samples = [],
     base,
     last = -1;
   return (faces, t, w, h) => {
     const dt = t - last;
     last = t;
+    if (t - lastUsable > 1.5 || faces.length > 1) base = undefined;
     const empty = (detail) => {
       if (!base) samples = [];
       return { person: false, found: {}, detail };
@@ -203,6 +222,7 @@ export function makeDesk() {
       Math.abs(p[33].y - p[263].y) > 0.25 * span
     )
       return empty("Посмотрите прямо, ближе к камере");
+    lastUsable = t;
     const l = (d(159, 145) + d(158, 153)) / (2 * d(33, 133)),
       r = (d(386, 374) + d(385, 380)) / (2 * d(362, 263));
     const markers = [
@@ -229,10 +249,12 @@ export function makeDesk() {
     }
     if (l < base[0] * 0.55 && r < base[1] * 0.55)
       found.closed = {
-        why: "Оба глаза раскрыты менее чем на 55% от исходного уровня",
+        why: "Раскрытие обоих глаз ниже 55% от исходного уровня не менее 0,8 с",
       };
     if (d(13, 14) > 0.48 * d(61, 291))
-      found.mouth = { why: "Расстояние между губами превышает 48% ширины рта" };
+      found.mouth = {
+        why: "Устойчивое раскрытие рта от 1,5 с. Проверьте, не говорил ли участник",
+      };
     return {
       person: true,
       markers,

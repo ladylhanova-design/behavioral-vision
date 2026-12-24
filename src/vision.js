@@ -1,5 +1,11 @@
 import * as tf from "@tensorflow/tfjs";
-import { makeMotion, makeSite, makeDesk, posePoints } from "./behavior.js";
+import {
+  cameraState,
+  makeMotion,
+  makeSite,
+  makeDesk,
+  posePoints,
+} from "./behavior.js";
 import {
   FaceLandmarker,
   PoseLandmarker,
@@ -12,23 +18,19 @@ import { setWasmPaths } from "@tensorflow/tfjs-backend-wasm";
 setWasmPaths("/wasm/");
 let pose, phone, weights;
 let site, desk;
-export async function load(scene) {
-  if (scene === "site" || scene === "desk") {
-    const files = await FilesetResolver.forVisionTasks("/wasm");
-    if (scene === "site")
-      site ??= await PoseLandmarker.createFromOptions(files, {
-        baseOptions: { modelAssetPath: "/models/pose_landmarker_lite.task" },
-        numPoses: 2,
-        runningMode: "IMAGE",
-      });
-    else
-      desk ??= await FaceLandmarker.createFromOptions(files, {
-        baseOptions: { modelAssetPath: "/models/face_landmarker.task" },
-        numFaces: 2,
-        runningMode: "IMAGE",
-      });
-    return null;
-  }
+export async function load() {
+  const files = await FilesetResolver.forVisionTasks("/wasm");
+
+  site ??= await PoseLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "/models/pose_landmarker_lite.task" },
+    numPoses: 2,
+    runningMode: "IMAGE",
+  });
+  desk ??= await FaceLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "/models/face_landmarker.task" },
+    numFaces: 2,
+    runningMode: "IMAGE",
+  });
   if (!pose) {
     await tf.setBackend("wasm");
     await tf.ready();
@@ -37,14 +39,11 @@ export async function load(scene) {
   tf.tidy(() => {
     pose.predict(tf.zeros([1, 256, 256, 3], "int32")).dataSync();
   });
-  phone ??= await ObjectDetector.createFromOptions(
-    await FilesetResolver.forVisionTasks("/wasm"),
-    {
-      baseOptions: { modelAssetPath: "/models/phone.tflite" },
-      scoreThreshold: 0.25,
-      categoryAllowlist: ["cell phone"],
-    },
-  );
+  phone ??= await ObjectDetector.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "/models/phone.tflite" },
+    scoreThreshold: 0.25,
+    categoryAllowlist: ["cell phone"],
+  });
   weights ??= await fetch("/models/action.json")
     .then((r) => r.json())
     .catch(() => null);
@@ -52,14 +51,14 @@ export async function load(scene) {
 }
 export function createAnalyzer() {
   const field = makeSite(),
-    operator = makeDesk(),
     motion = makeMotion(),
     small = document.createElement("canvas");
   small.width = 96;
   small.height = 54;
   const sc = small.getContext("2d", { willReadFrequently: true });
   sc.imageSmoothingQuality = "high";
-  let seq = [],
+  let operator = makeDesk(),
+    seq = [],
     counter = 0,
     cls,
     boxes = [],
@@ -72,49 +71,101 @@ export function createAnalyzer() {
     const w = (cv.width = Math.min(800, v.videoWidth)),
       h = (cv.height = Math.round((v.videoHeight * w) / v.videoWidth));
     ctx.drawImage(v, 0, 0, w, h);
-    if (config.scene === "site") {
-      const result = field(
-        site.detect(cv).landmarks.map((a) => posePoints(a, w, h)),
-        t,
-      );
-      sc.drawImage(cv, 0, 0, 96, 54);
-      const rgb = sc.getImageData(0, 0, 96, 54).data;
-      const gray = Uint8Array.from({ length: 96 * 54 }, (_, i) =>
-        Math.round(
-          0.299 * rgb[i * 4] + 0.587 * rgb[i * 4 + 1] + 0.114 * rgb[i * 4 + 2],
-        ),
-      );
-      const burst = motion(gray, t, result.person);
-      if (burst) result.found.burst = burst;
-      return { w, h, ...result };
+    const poses = site.detect(cv).landmarks.map((a) => posePoints(a, w, h));
+    const faces = poses.length > 1 ? [] : desk.detect(cv).faceLandmarks;
+    const { multiple, faceInput, postureInput } = cameraState(poses, faces);
+    const result = field(postureInput, t);
+    if (multiple) operator = makeDesk();
+    const face = operator(faceInput, t, w, h);
+    const out = {
+      ...result,
+      w,
+      h,
+      multiple,
+      face: face.person,
+      markers: face.markers,
+      faceHint: multiple
+        ? "Для анализа мимики нужен один человек"
+        : face.detail,
+      boxes: [],
+      single: false,
+      found: { ...result.found, ...face.found },
+    };
+    sc.drawImage(cv, 0, 0, 96, 54);
+    const rgb = sc.getImageData(0, 0, 96, 54).data;
+    const gray = Uint8Array.from({ length: 96 * 54 }, (_, i) =>
+      Math.round(
+        0.299 * rgb[i * 4] + 0.587 * rgb[i * 4 + 1] + 0.114 * rgb[i * 4 + 2],
+      ),
+    );
+    const burst = motion(gray, t, result.person);
+    if (burst) out.found.burst = burst;
+    if (multiple) {
+      seq = [];
+      counter = 0;
+      cls = null;
+      boxes = [];
+      lastBox = -1;
+      lastFull = -1;
+      return out;
     }
-    if (config.scene === "desk")
-      return { w, h, ...operator(desk.detect(cv).faceLandmarks, t, w, h) };
-    const size = Math.max(w, h),
-      dx = Math.floor((size - w) / 2),
-      dy = Math.floor((size - h) / 2);
-    const data = tf.tidy(() => {
-      const input = tf.browser.fromPixels(cv).pad([
-        [dy, size - h - dy],
-        [dx, size - w - dx],
-        [0, 0],
-      ]);
-      const a = tf.image
-        .resizeBilinear(input, [256, 256])
-        .cast("int32")
-        .expandDims();
-      return pose.predict(a).dataSync();
-    });
-    const p = Array.from({ length: 17 }, (_, i) => ({
-      x: data[i * 3 + 1] * size - dx,
-      y: data[i * 3] * size - dy,
-      q: data[i * 3 + 2],
-    }));
+    const mp = poses[0];
+    const usable = (i) =>
+      mp &&
+      mp[i].q > 0.45 &&
+      mp[i].y >= 0 &&
+      mp[i].y < h &&
+      mp[i].x >= 0 &&
+      mp[i].x < w;
+    // Keep face sampling responsive on close-ups, where the legs and hands are outside the frame.
+    if (
+      face.markers &&
+      !usable(9) &&
+      !usable(10) &&
+      !usable(11) &&
+      !usable(12)
+    ) {
+      seq = [];
+      counter = 0;
+      cls = null;
+      boxes = [];
+      lastBox = -1;
+      lastFull = -1;
+      return out;
+    }
+    const needMoveNet = !face.markers || (usable(11) && usable(12));
+    let p = mp;
+    if (needMoveNet) {
+      const size = Math.max(w, h),
+        dx = Math.floor((size - w) / 2),
+        dy = Math.floor((size - h) / 2);
+      const data = tf.tidy(() => {
+        const input = tf.browser.fromPixels(cv).pad([
+          [dy, size - h - dy],
+          [dx, size - w - dx],
+          [0, 0],
+        ]);
+        const a = tf.image
+          .resizeBilinear(input, [256, 256])
+          .cast("int32")
+          .expandDims();
+        return pose.predict(a).dataSync();
+      });
+      p = Array.from({ length: 17 }, (_, i) => ({
+        x: data[i * 3 + 1] * size - dx,
+        y: data[i * 3] * size - dy,
+        q: data[i * 3 + 2],
+      }));
+    }
     const person = p.slice(5, 13).filter((a) => a.q > 0.22).length >= 3;
-    if (t - last > 0.6 || !person) {
+    if (t - last > 0.6 || !person || !needMoveNet) {
       seq = [];
       cls = null;
       counter = 0;
+    }
+    if (!person) {
+      boxes = [];
+      lastBox = -1;
     }
     if (t - lastBox >= 0.18 || lastBox < 0) {
       boxes = [];
@@ -162,6 +213,7 @@ export function createAnalyzer() {
     }
     if (
       person &&
+      needMoveNet &&
       p[11].q > 0.22 &&
       p[12].q > 0.22 &&
       p[5].q > 0.22 &&
@@ -179,13 +231,16 @@ export function createAnalyzer() {
     }
     last = t;
     return {
-      p,
+      ...out,
+      p: person && needMoveNet ? p : null,
       boxes,
-      w,
-      h,
-      person,
       cls,
-      found: person ? signals(p, boxes, cls, config.threshold) : {},
+      single: person,
+      people: result.people.length ? result.people : person ? [p] : [],
+      found: {
+        ...out.found,
+        ...(person ? signals(p, boxes, cls, config.threshold) : {}),
+      },
     };
   };
 }
@@ -201,14 +256,10 @@ export function draw(canvas, f, show) {
       c.arc(a.x, a.y, 2, 0, Math.PI * 2);
       c.fill();
     }
-    return;
   }
-  if (!f.person) return;
   if (f.people) {
     f.people.forEach((p, i) => skeleton(c, p, i ? "#8cbcff" : "#58ffe2"));
-    return;
   }
-  skeleton(c, f.p, "#58ffe2");
   for (const b of f.boxes) {
     c.strokeStyle = "#ffd957";
     c.strokeRect(b.x, b.y, b.w, b.h);

@@ -25,7 +25,6 @@ import {
   ScanEye,
   Info,
   Trash2,
-  CircleDot,
   History,
   BookOpen,
 } from "lucide-react";
@@ -36,14 +35,13 @@ import {
   stats,
   csv,
   status,
-  classes,
   periods,
   csvPeriods,
 } from "./core";
 import { load, createAnalyzer, draw } from "./vision";
 import { collect, features, nearest } from "./gait";
 import "./style.css";
-import { scenarios } from "./behavior.js";
+import { groups, scopes } from "./behavior.js";
 
 const pages = [
   "Мониторинг",
@@ -64,8 +62,8 @@ const icons = [
   BookOpen,
 ];
 const defaultConfig = {
-  scene: "site",
-  zone: "Площадка",
+  scene: "all",
+  zone: "Комплексный анализ",
   threshold: 0.85,
   dwell: 0.65,
   gap: 1.6,
@@ -97,7 +95,7 @@ function App() {
   const [page, go] = useState(0),
     [config, setConfig] = useState(() => {
       const a = read("config", defaultConfig);
-      return a.scene ? a : { ...a, scene: "site", zone: "Площадка" };
+      return { ...defaultConfig, ...a, scene: "all", zone: defaultConfig.zone };
     });
   const [mode, setMode] = useState("idle"),
     [error, err] = useState(""),
@@ -127,25 +125,6 @@ function App() {
       )
       .catch(() => {});
   }, []);
-  function changeScene(scene) {
-    if (busy) return;
-    const next = { ...config, scene, zone: scenarios[scene].name };
-    setConfig(next);
-    save("config", next);
-    select(null);
-    setMode("idle");
-    setFull(null);
-    setFilter("all");
-    err("");
-    const v = video.current;
-    v.pause();
-    v.onended = null;
-    v.removeAttribute("src");
-    v.load();
-    if (r.url) URL.revokeObjectURL(r.url);
-    run.current = { s: new Session(next), legs: [] };
-    canvas.current.width = 1;
-  }
   function update(a) {
     setArchive(a);
     save("archive", a);
@@ -188,7 +167,7 @@ function App() {
         cur.last = t;
         cur.f = f;
         const before = cur.s.events.length;
-        cur.s.step(t, f.found, f.person, f.pair);
+        cur.s.step(t, f.found, f.person, f.pair, f.face, f.single, f.multiple);
         const high = cur.s.events
           .slice(before)
           .find((e) => e.priority === "Высокий");
@@ -200,7 +179,7 @@ function App() {
             until: t + 4,
           };
         draw(canvas.current, f, show.current);
-        if (cur.gait) {
+        if (cur.gait && f.p) {
           const x = collect(f.p);
           if (x && cur.legs.length < 600) cur.legs.push(x);
         }
@@ -228,11 +207,11 @@ function App() {
     const cur = (run.current = {
       s: Object.assign(new Session(config), { key: Date.now(), type }),
       legs: [],
-      gait: consent && config.scene === "solo",
+      gait: consent,
     });
     canvas.current.width = 1;
     try {
-      const hasNet = await load(config.scene);
+      const hasNet = await load();
       if (cur.cancel) return;
       setFull(hasNet);
       cur.analyze = createAnalyzer();
@@ -334,35 +313,33 @@ function App() {
       new Blob([csv(s)], { type: "text/csv;charset=utf-8" }),
       "events-" + s.key + ".csv",
     );
-  const phone = stats(s, "phone"),
-    pending = s.events.filter((e) => e.status === "pending").length;
+  const pending = s.events.filter((e) => e.status === "pending").length;
   const scene = s.config.scene || "solo",
-    view = scenarios[scene];
-  const chart = view.keys
+    keys = scopes[scene] || scopes.all;
+  const faceTime = s.faceTime ?? (scene === "desk" ? s.seen : 0);
+  const chart = keys
     .map((k) => ({ ...stats(s, k), k }))
     .sort((a, b) => b.count - a.count);
+  const measures = {
+    attention: faceTime,
+    posture: s.postureTime,
+    activity: s.seen,
+    interaction: s.paired,
+    actions: s.singleTime,
+  };
+  const available = (k) =>
+    scene !== "all" ||
+    s.hits[k] > 0 ||
+    measures[groups.find((g) => g.keys.includes(k))?.id] > 0;
+  const groupFilter = groups.find((g) => g.id === filter);
   const metrics = [
     [Timer, "Время анализа", clock(s.time), s.type || "Нет источника"],
-    scene === "site"
-      ? [
-          UsersRound,
-          "Оба в кадре",
-          (s.paired || 0).toFixed(1) + " с",
-          "Две различимые позы",
-        ]
-      : scene === "desk"
-        ? [
-            Eye,
-            "Глаза прикрыты",
-            s.seen >= 10 ? pct(s.closedTime / s.seen) : "—",
-            "Из " + s.seen.toFixed(1) + " с наблюдения",
-          ]
-        : [
-            Smartphone,
-            "Телефон у руки",
-            phone.count,
-            phone.seconds.toFixed(1) + " с суммарно",
-          ],
+    [
+      ScanEye,
+      "Доля времени с данными",
+      s.time ? pct(Math.min(1, (s.observed ?? s.seen) / s.time)) : "—",
+      "Поза, жесты или мимика",
+    ],
     [
       Activity,
       "Эпизоды",
@@ -372,7 +349,13 @@ function App() {
     [ListChecks, "На проверке", pending, "Решение оператора"],
   ];
   const events = s.events
-    .filter((e) => filter === "all" || filter === e.k || filter === e.status)
+    .filter(
+      (e) =>
+        filter === "all" ||
+        filter === e.k ||
+        groupFilter?.keys.includes(e.k) ||
+        filter === e.status,
+    )
     .reverse();
   const f = r.f,
     profile = busy ? null : features(r.legs),
@@ -415,7 +398,7 @@ function App() {
           );
         })}
         <footer>
-          <span className="dot" /> Прототип 1.1
+          <span className="dot" /> Прототип 1.2
           <br />
           Анализ поведения
         </footer>
@@ -424,7 +407,8 @@ function App() {
         <div className="top">
           <div>
             <small>
-              Видеоаналитика <ChevronRight /> {selected ? "Архив" : view.name}
+              Видеоаналитика <ChevronRight />{" "}
+              {selected ? "Архив" : "Анализ поведения"}
             </small>
             <h1>{pages[page]}</h1>
           </div>
@@ -483,27 +467,6 @@ function App() {
             </button>
           </div>
         )}
-        {page === 0 && (
-          <div className="scenarios" role="group" aria-label="Сценарий съёмки">
-            {Object.entries(scenarios).map(([k, a], i) => {
-              const Icon = [UsersRound, Eye, PersonStanding][i];
-              return (
-                <button
-                  key={k}
-                  disabled={busy}
-                  aria-pressed={scene === k}
-                  onClick={() => changeScene(k)}
-                >
-                  <Icon />
-                  <span>
-                    {a.name}
-                    <small>{a.sub}</small>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
         {page < 3 && (
           <div className="metrics">
             {metrics.map(([Icon, name, val, desc]) => (
@@ -544,7 +507,7 @@ function App() {
                     toggle(!overlay);
                   }}
                 />
-                {scene === "desk" ? "Показывать точки" : "Показывать скелет"}
+                Показывать разметку
               </label>
             </div>
             <div className="screen">
@@ -558,20 +521,20 @@ function App() {
               <canvas ref={canvas} hidden={!overlay || mode === "done"} />
               {["idle", "loading"].includes(mode) && (
                 <div className="intro">
-                  {demo && scene === "solo" && (
-                    <video muted playsInline src="/sample.mp4#t=2" />
-                  )}
+                  {demo && <video muted playsInline src="/sample.mp4#t=2" />}
                   <div>
                     <ScanEye size={48} />
                     <h2>
-                      {mode === "loading" ? "Подготовка моделей…" : view.title}
+                      {mode === "loading"
+                        ? "Подготовка моделей…"
+                        : "Мониторинг поведения"}
                     </h2>
                     <p>
                       {mode === "loading"
                         ? "Первый запуск может занять несколько секунд"
-                        : view.hint}
+                        : "Подключите камеру или откройте запись. Система определит, какие признаки видны в кадре."}
                     </p>
-                    {mode === "idle" && scene === "solo" && demo && (
+                    {mode === "idle" && demo && (
                       <button onClick={() => start("Пример")}>
                         <Play />
                         Запустить пример
@@ -606,7 +569,11 @@ function App() {
             <div className="under">
               <small>
                 {busy && f
-                  ? f.detail || (f.person ? "Поза найдена" : "Поза не видна")
+                  ? f.face
+                    ? "Мимика · измерение активно"
+                    : f.single && !f.person
+                      ? "Видны жесты"
+                      : f.detail
                   : "Видео остаётся на устройстве"}
               </small>
               <small>
@@ -615,7 +582,7 @@ function App() {
                     " кадр/с · " +
                     r.latency +
                     " мс"
-                  : view.model}
+                  : "Без микрофона"}
               </small>
             </div>
           </section>
@@ -626,40 +593,90 @@ function App() {
                 <ChevronRight />
               </button>
             </div>
-            {chart.slice(0, 5).map((a) => (
-              <button
-                key={a.k}
-                className="stat"
-                onClick={() => {
-                  nav(1);
-                  setFilter(a.k);
-                }}
-              >
-                <i style={{ background: kinds[a.k][1] }} />
-                {kinds[a.k][0]}
-                <b>{a.count}</b>
-              </button>
-            ))}
+            {groups.map((g, i) => {
+              const Icon = [
+                Eye,
+                PersonStanding,
+                Activity,
+                UsersRound,
+                Smartphone,
+              ][i];
+              const count = g.keys.reduce((n, k) => n + stats(r.s, k).count, 0);
+              const ready = [
+                f?.face,
+                f?.person && !f?.multiple,
+                f?.person,
+                f?.pair,
+                f?.single,
+              ][i];
+              const measured = measures[g.id] > 0 || count > 0;
+              const tips = [
+                f?.face ? "Калибровка завершена" : f?.faceHint,
+                "Нужен один человек в кадре",
+                "Корпус не виден",
+                "Нужны две различимые позы",
+                "Нужны различимые кисти и плечи",
+              ];
+              return (
+                <button
+                  key={g.id}
+                  className="stat behavior"
+                  onClick={() => {
+                    nav(1);
+                    setFilter(g.id);
+                  }}
+                >
+                  <span
+                    className={"symbol " + (busy && ready ? "measuring" : "")}
+                  >
+                    <Icon />
+                  </span>
+                  <span>
+                    {g.title}
+                    <small>
+                      {busy && f && !ready
+                        ? tips[i]
+                        : mode === "done" && !measured
+                          ? "Недостаточно данных"
+                          : g.hint}
+                    </small>
+                  </span>
+                  <b>{measured ? count : "—"}</b>
+                </button>
+              );
+            })}
             <div className="result">
-              <small>{busy ? "Текущие признаки" : "Режим обработки"}</small>
+              <small>
+                {busy
+                  ? "В кадре"
+                  : mode === "done"
+                    ? "Итог наблюдения"
+                    : "Условия наблюдения"}
+              </small>
               <b>
                 {busy && f
-                  ? !f.person && !f.found.burst && scene !== "solo"
-                    ? f.detail
-                    : Object.keys(f.found)
-                        .map((k) => kinds[k][0])
-                        .join(" · ") || "Нет устойчивого сигнала"
-                  : view.name}
+                  ? Object.keys(f.found)
+                      .map((k) => kinds[k][0])
+                      .join(" · ") ||
+                    (f.face || f.person || f.single
+                      ? "Наблюдение продолжается"
+                      : "Ожидание участника")
+                  : mode === "done"
+                    ? clock(r.s.time) +
+                      " · Сигналы за сессию — " +
+                      r.s.events.length
+                    : "Калибровка по открытым глазам"}
               </b>
               <small>
-                {scene !== "solo"
-                  ? view.note
-                  : full === false
-                    ? "Без весов LSTM"
-                    : busy && f?.cls
-                      ? "LSTM · " + classes[f.cls.i] + " · " + pct(f.cls.score)
-                      : "Поза и детектор телефона"}
+                {mode === "done"
+                  ? "В аналитике доступны интервалы по 30 секунд."
+                  : busy && f?.face
+                    ? "Показатели мимики доступны. Подтвердите эпизоды по записи."
+                    : "Для оценки мимики смотрите прямо в камеру с открытыми глазами не менее двух секунд."}
               </small>
+              {full === false && (
+                <small>Дополнительная модель жестов недоступна</small>
+              )}
             </div>
           </section>
           <div className="options">
@@ -672,17 +689,13 @@ function App() {
               />{" "}
               Сохранить видео с камеры после завершения
             </label>
-            {demo && scene === "solo" && mode === "done" && (
+            {demo && mode === "done" && (
               <button onClick={() => start("Пример")}>
                 <Play />
                 Повторить пример
               </button>
             )}
-            <span>
-              {scene === "desk"
-                ? "Только с согласия участника"
-                : "Без микрофона"}
-            </span>
+            <span>С согласия участников</span>
           </div>
         </div>
         {page <= 1 && (
@@ -702,7 +715,14 @@ function App() {
                         {v}
                       </option>
                     ))}
-                    {view.keys.map((k) => (
+                    {groups
+                      .filter((g) => g.keys.some((k) => keys.includes(k)))
+                      .map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.title}
+                        </option>
+                      ))}
+                    {keys.map((k) => (
                       <option value={k} key={k}>
                         {kinds[k][0]}
                       </option>
@@ -782,7 +802,7 @@ function App() {
             {!events.length && (
               <p className="empty">
                 {s.samples
-                  ? !s.seen
+                  ? !(s.observed ?? s.seen)
                     ? "Пока недостаточно видимых данных для анализа"
                     : "Подходящих событий пока нет"
                   : "Здесь появятся эпизоды после начала анализа"}
@@ -792,7 +812,162 @@ function App() {
         )}
         {page === 2 && (
           <section className="detail">
-            <h2>Частота и длительность действий</h2>
+            <h2>Динамика поведения</h2>
+            {scene === "all" && (
+              <>
+                <p>
+                  Показатели рассчитаны по одному видеопотоку. Время наблюдения
+                  за разными признаками может совпадать.
+                </p>
+                <div className="compare">
+                  <div>
+                    <small>Поза в кадре</small>
+                    <b>{s.seen.toFixed(1)} с</b>
+                  </div>
+                  <div>
+                    <small>Видны два человека</small>
+                    <b>{s.paired.toFixed(1)} с</b>
+                  </div>
+                  <div>
+                    <small>Мимика после калибровки</small>
+                    <b>{faceTime.toFixed(1)} с</b>
+                  </div>
+                  <div>
+                    <small>Время с прикрытыми веками</small>
+                    <b>{faceTime >= 10 ? pct(s.closedTime / faceTime) : "—"}</b>
+                  </div>
+                </div>
+                <h3>Признаки возможной сонливости</h3>
+                <p>
+                  Система отслеживает частоту и длительность прикрытия век, а
+                  также эпизоды мимики, похожие на зевоту. Сравнение соседних
+                  интервалов помогает заметить повторяющиеся эпизоды. Разговор,
+                  взгляд вниз и блики на очках могут влиять на измерения.
+                </p>
+                {s.intervals?.length > 0 && (
+                  <>
+                    <div className="scroll">
+                      <table>
+                        <thead>
+                          <tr>
+                            {[
+                              "Период",
+                              "Поза",
+                              "Две позы",
+                              "Мимика",
+                              "Доля прикрытия век",
+                              "Длительные эпизоды",
+                              "Возможная зевота",
+                              "Все сигналы",
+                            ].map((x) => (
+                              <th key={x}>{x}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {periods(s).map((a) => (
+                            <tr key={a.start}>
+                              <td>
+                                {clock(a.start)} – {clock(a.end)}
+                              </td>
+                              <td>{a.seen.toFixed(1)} с</td>
+                              <td>{a.paired.toFixed(1)} с</td>
+                              <td>{a.face.toFixed(1)} с</td>
+                              <td>
+                                {a.share == null ? "—" : pct(a.share)}
+                                <div
+                                  className="meter"
+                                  style={{
+                                    width: pct(a.share || 0),
+                                    background: "var(--blue)",
+                                  }}
+                                />
+                              </td>
+                              <td>{a.face ? a.closures : "—"}</td>
+                              <td>{a.face ? a.yawns : "—"}</td>
+                              <td>{a.events}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p>
+                      Каждая строка охватывает до 30 секунд. Доля учитывает и
+                      короткие моргания. Для её расчёта нужно минимум 10 секунд
+                      видимости лица после калибровки. Прочерк означает, что
+                      данных недостаточно. Длительные эпизоды отсчитываются от
+                      0,8 с.
+                    </p>
+                    <button
+                      onClick={() =>
+                        download(
+                          new Blob([csvPeriods(s)], {
+                            type: "text/csv;charset=utf-8",
+                          }),
+                          "periods-" + s.key + ".csv",
+                        )
+                      }
+                    >
+                      <Download />
+                      Интервалы CSV
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+            {s.time > 0 && s.events.some((e) => e.status !== "rejected") && (
+              <>
+                <h3>Последовательность событий</h3>
+                <p>
+                  {!busy && !selected && s.type !== "Камера"
+                    ? "Нажмите на цветную отметку, чтобы просмотреть фрагмент записи."
+                    : "Каждая отметка показывает начало и длительность эпизода."}
+                </p>
+                <div className="tracks">
+                  {chart
+                    .filter((a) => a.count)
+                    .map((a) => (
+                      <div className="trackRow" key={a.k}>
+                        <span>{kinds[a.k][0]}</span>
+                        <div className="track">
+                          {s.events
+                            .filter(
+                              (e) => e.k === a.k && e.status !== "rejected",
+                            )
+                            .map((e) => (
+                              <button
+                                key={e.id}
+                                disabled={
+                                  busy || !!selected || s.type === "Камера"
+                                }
+                                title={kinds[e.k][0] + " · " + clock(e.start)}
+                                aria-label={
+                                  kinds[e.k][0] + " " + clock(e.start)
+                                }
+                                style={{
+                                  background: kinds[e.k][1],
+                                  left: (100 * e.start) / s.time + "%",
+                                  width:
+                                    (100 * (e.end - e.start)) / s.time + "%",
+                                }}
+                                onClick={() => review(e)}
+                              />
+                            ))}
+                        </div>
+                      </div>
+                    ))}
+                  <div className="trackRow">
+                    <span />
+                    <div className="timeTicks">
+                      {[0, 0.25, 0.5, 0.75, 1].map((t) => (
+                        <small key={t}>{clock(s.time * t)}</small>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+            <h3>Частота и длительность действий</h3>
             <p>
               За всю сессию · без отклонённых. Признаки могут совпадать по
               времени. Частота за час доступна с первой полной минуты.
@@ -828,47 +1003,57 @@ function App() {
                           }}
                         />
                       </td>
-                      <td>{s.hits[a.k] || 0}</td>
-                      <td>{a.count}</td>
-                      <td>{a.verified}</td>
-                      <td>{a.seconds.toFixed(1)} с</td>
-                      <td>{a.freq?.toFixed(1) || "—"}</td>
+                      {available(a.k) ? (
+                        <>
+                          <td>{s.hits[a.k] || 0}</td>
+                          <td>{a.count}</td>
+                          <td>{a.verified}</td>
+                          <td>{a.seconds.toFixed(1)} с</td>
+                          <td>{a.freq?.toFixed(1) || "—"}</td>
+                        </>
+                      ) : (
+                        <td colSpan={5}>
+                          <small>Недостаточно данных</small>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            {scene === "solo" ? (
-              <>
-                <h3>Проверка правила объединения</h3>
-                <p>
-                  Оба алгоритма обрабатывают один поток сигналов о телефоне у
-                  руки. Показаны результаты до проверки оператором.
-                </p>
-                <div className="compare">
-                  <div>
-                    <small>Только по времени</small>
-                    <b>{s.baseCount}</b>
+            {scene === "all" || scene === "solo" ? (
+              (scene === "solo" || s.hits.phone > 0) && (
+                <>
+                  <h3>Проверка подсчёта эпизодов с телефоном</h3>
+                  <p>
+                    Оба алгоритма обрабатывают один поток сигналов о телефоне у
+                    руки. Показаны результаты до проверки оператором.
+                  </p>
+                  <div className="compare">
+                    <div>
+                      <small>Только по времени</small>
+                      <b>{s.baseCount}</b>
+                    </div>
+                    <div>
+                      <small>С учётом жеста</small>
+                      <b>{s.events.filter((e) => e.k === "phone").length}</b>
+                    </div>
+                    <div>
+                      <small>Разница в числе эпизодов</small>
+                      <b>
+                        {s.baseCount -
+                          s.events.filter((e) => e.k === "phone").length}
+                      </b>
+                    </div>
                   </div>
-                  <div>
-                    <small>С учётом жеста</small>
-                    <b>{s.events.filter((e) => e.k === "phone").length}</b>
-                  </div>
-                  <div>
-                    <small>Разница в числе эпизодов</small>
-                    <b>
-                      {s.baseCount -
-                        s.events.filter((e) => e.k === "phone").length}
-                    </b>
-                  </div>
-                </div>
-                <p>
-                  Если жест сохраняется, повторное обнаружение телефона в
-                  течение 12 секунд продлевает эпизод. Длительность включает
-                  время между обнаружениями. Проверьте объединённые фрагменты
-                  вручную.
-                </p>
-              </>
+                  <p>
+                    Если жест сохраняется, повторное обнаружение телефона в
+                    течение 12 секунд продлевает эпизод. Длительность включает
+                    время между обнаружениями. Проверьте объединённые фрагменты
+                    вручную.
+                  </p>
+                </>
+              )
             ) : (
               <>
                 <h3>Качество наблюдения</h3>
@@ -899,7 +1084,7 @@ function App() {
                     <b>{Math.max(0, s.time - s.seen).toFixed(1)} с</b>
                   </div>
                 </div>
-                <p>{view.note}</p>
+
                 <p>
                   {scene === "site"
                     ? "Всплеск движения может быть вызван техникой или вибрацией камеры. Для анализа наклона нужен один видимый человек. Без двух различимых поз взмах рядом с человеком оценить нельзя."
@@ -907,98 +1092,83 @@ function App() {
                 </p>
               </>
             )}
-            {scene !== "solo" && s.intervals?.length > 0 && (
-              <>
-                <h3>Динамика за каждые 30 секунд</h3>
-                <p>
-                  Время сигнала определяет интервал. Последний интервал может
-                  быть короче.{" "}
-                  {scene === "desk"
-                    ? "При видимости менее 10 секунд доля не рассчитывается."
-                    : "Доля рассчитана от длительности интервала."}
-                </p>
-                <div className="scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        {[
-                          "Период",
-                          "Наблюдение",
-                          scene === "desk" ? "Глаза прикрыты" : "Две позы",
-                          "Доля",
-                          "Сигналы",
-                        ].map((x) => (
-                          <th key={x}>{x}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {periods(s).map((r) => {
-                        const share =
-                          scene === "desk"
-                            ? r.share
-                            : r.paired / (r.end - r.start);
-                        return (
-                          <tr key={r.start}>
-                            <td>
-                              {clock(r.start)} – {clock(r.end)}
-                            </td>
-                            <td>{r.seen.toFixed(1)} с</td>
-                            <td>
-                              {(scene === "desk" ? r.closed : r.paired).toFixed(
-                                1,
-                              )}{" "}
-                              с
-                            </td>
-                            <td>
-                              {share == null ? "—" : pct(share)}
-                              <div
-                                className="meter"
-                                style={{
-                                  width: pct(share || 0),
-                                  background: "var(--blue)",
-                                }}
-                              />
-                            </td>
-                            <td>{r.events}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                <button
-                  onClick={() =>
-                    download(
-                      new Blob([csvPeriods(s)], {
-                        type: "text/csv;charset=utf-8",
-                      }),
-                      "periods-" + s.key + ".csv",
-                    )
-                  }
-                >
-                  <Download />
-                  Интервалы CSV
-                </button>
-              </>
-            )}
-            <h3>Временная шкала</h3>
-            <div className="timeline">
-              {s.events
-                .filter((e) => e.status !== "rejected")
-                .map((e) => (
-                  <div
-                    key={e.id}
-                    title={kinds[e.k][0] + " " + clock(e.start)}
-                    style={{
-                      background: kinds[e.k][1],
-                      top: 4 + view.keys.indexOf(e.k) * 8,
-                      left: (e.start / s.time) * 100 + "%",
-                      width: ((e.end - e.start) / s.time) * 100 + "%",
-                    }}
-                  />
-                ))}
-            </div>
+            {(scene === "site" || scene === "desk") &&
+              s.intervals?.length > 0 && (
+                <>
+                  <h3>Динамика за каждые 30 секунд</h3>
+                  <p>
+                    Время сигнала определяет интервал. Последний интервал может
+                    быть короче.{" "}
+                    {scene === "desk"
+                      ? "При видимости менее 10 секунд доля не рассчитывается."
+                      : "Доля рассчитана от длительности интервала."}
+                  </p>
+                  <div className="scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          {[
+                            "Период",
+                            "Наблюдение",
+                            scene === "desk" ? "Глаза прикрыты" : "Две позы",
+                            "Доля",
+                            "Сигналы",
+                          ].map((x) => (
+                            <th key={x}>{x}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {periods(s).map((r) => {
+                          const share =
+                            scene === "desk"
+                              ? r.share
+                              : r.paired / (r.end - r.start);
+                          return (
+                            <tr key={r.start}>
+                              <td>
+                                {clock(r.start)} – {clock(r.end)}
+                              </td>
+                              <td>{r.seen.toFixed(1)} с</td>
+                              <td>
+                                {(scene === "desk"
+                                  ? r.closed
+                                  : r.paired
+                                ).toFixed(1)}{" "}
+                                с
+                              </td>
+                              <td>
+                                {share == null ? "—" : pct(share)}
+                                <div
+                                  className="meter"
+                                  style={{
+                                    width: pct(share || 0),
+                                    background: "var(--blue)",
+                                  }}
+                                />
+                              </td>
+                              <td>{r.events}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <button
+                    onClick={() =>
+                      download(
+                        new Blob([csvPeriods(s)], {
+                          type: "text/csv;charset=utf-8",
+                        }),
+                        "periods-" + s.key + ".csv",
+                      )
+                    }
+                  >
+                    <Download />
+                    Интервалы CSV
+                  </button>
+                </>
+              )}
             {scene === "solo" && (
               <p>
                 Поза видна примерно {s.seen.toFixed(1)} с из {s.time.toFixed(1)}{" "}
@@ -1036,10 +1206,10 @@ function App() {
               Участники согласны на сравнение походки
             </label>
             <p>
-              Включите сбор до запуска. В мониторинге выберите «Один участник» и
-              запишите один проход сбоку в полный рост. Завершите сессию,
-              вернитесь сюда и сохраните образец. Для сравнения запустите новую
-              сессию с другим проходом.
+              Включите сбор до запуска. В разделе «Мониторинг» запишите один
+              проход сбоку в полный рост. Завершите сессию, вернитесь сюда и
+              сохраните образец. Для сравнения запустите новую сессию с другим
+              проходом.
             </p>
             <h3>Кадров с видимыми ногами · {r.legs.length}</h3>
             <p>
@@ -1137,10 +1307,7 @@ function App() {
         {page === 5 && (
           <section className="detail">
             <h2>Параметры жестов и телефона</h2>
-            <p>
-              Изменения применяются при следующем запуске сценария «Один
-              участник».
-            </p>
+            <p>Изменения вступят в силу при следующем запуске анализа.</p>
             <fieldset disabled={busy}>
               {[
                 ["threshold", "Порог оценки LSTM", 0.5, 0.99, 0.01],
@@ -1180,21 +1347,22 @@ function App() {
             </fieldset>
             <p>
               Приоритет проверки повышается при резком снижении корпуса,
-              последующей неподвижности в наклоне или возможном падении. Условия
-              для площадки и операторной описаны в методике.
+              последующей неподвижности в наклоне или возможном падении.
+              Критерии описаны в разделе «Методика».
             </p>
           </section>
         )}
         {page === 6 && (
           <section className="detail">
             <h2>Как интерпретировать результаты</h2>
-            <h3>Площадка · до двух человек</h3>
+            <h3>Двигательная активность и взаимодействие</h3>
             <p>
               Закрепите камеру, оставьте в кадре пространство вокруг людей.
               Система отмечает быстрый взмах кисти рядом с другим человеком и
               всплеск движения в сцене. Первый признак требует двух различимых
-              поз, второй чувствителен также к перемещению оборудования.{" "}
-              {scenarios.site.note}
+              поз, второй чувствителен также к перемещению оборудования. Похожий
+              жест возможен при передаче инструмента или оказании помощи. По
+              видео нельзя установить намерение человека.
             </p>
             <p>
               Для одного человека измеряется наклон корпуса в плоскости кадра.
@@ -1203,25 +1371,31 @@ function App() {
               и таза с наклоном за 1 с. Проверьте, не выполняется ли работа у
               низко расположенного узла.
             </p>
-            <h3>Операторная · один доброволец</h3>
+            <h3>Мимические признаки возможной сонливости</h3>
             <p>
-              {scenarios.desk.hint} При смене участника запустите новую сессию.
-              После калибровки фиксируются двустороннее прикрытие глаз ниже 55%
-              начального раскрытия от 0,8 с и раскрытие рта свыше 48% его ширины
-              от 1,5 с. {scenarios.desk.note}
+              Для калибровки один участник смотрит прямо в камеру с открытыми
+              глазами не менее двух секунд. Если система видит нескольких людей,
+              анализ мимики приостанавливается. Когда в кадре остаётся один
+              человек, калибровка начинается заново. При смене участника
+              запустите новую сессию. Система отмечает эпизод, если оба глаза
+              остаются раскрыты менее чем на 55% от исходного уровня в течение
+              0,8 с или дольше. Признаком возможной зевоты считается расстояние
+              между губами свыше 48% ширины рта в течение 1,5 с или дольше.
+              Такое выражение лица бывает и при разговоре или смехе. Показатели
+              требуют проверки и сами по себе не подтверждают утомление.
             </p>
             <p>
               Прочерк в графе оценки означает применение геометрического или
               временного правила. Пороги экспериментальные. Нулевая частота при
               плохом обзоре ничего не говорит об отсутствии события.
             </p>
-            <h3>Один участник · жесты</h3>
+            <h3>Жесты и взаимодействие с предметами</h3>
             <p>
               В кадре должны быть видны плечи, руки и корпус. Разные люди в
               одной сессии суммируются. Смена человека автоматически не
               определяется.
             </p>
-            <h3>Три признака жестов</h3>
+
             <p>
               «Телефон у руки» требует видимого телефона рядом с кистью. «Рука у
               лица» — только жест. LSTM оценивает последовательность из 20 поз с
@@ -1238,12 +1412,13 @@ function App() {
               В журнале завершённой записи нажмите время, чтобы проверить
               фрагмент. Отклонённые события сохраняются для аудита.
             </p>
-            <h3>Проверка гипотезы</h3>
+            <h3>Как сопоставлять эпизоды</h3>
             <p>
-              Разметьте эпизоды на независимых записях. Сравните модель по позе
-              и правило «предмет + кисть» по пропускам, ложным тревогам в час и
-              задержке. Данные не подтверждают пригодность для автоматических
-              кадровых решений.
+              На общей шкале сравните начало и длительность движений. Например,
+              после быстрого опускания корпуса человек может сразу выпрямиться
+              или остаться неподвижным. Для проверки выберите отметку на шкале
+              завершённого видео. Измерения относятся ко всей записи и не дают
+              оснований для кадровых решений.
             </p>
           </section>
         )}
