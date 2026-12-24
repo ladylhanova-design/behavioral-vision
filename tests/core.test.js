@@ -15,7 +15,7 @@ test("short, intermittent and sustained signals", () => {
   assert.equal(stats(s, "phone").count, 2);
   assert.equal(s.events[0].start, 2);
   assert.equal(s.events[0].end, 6.9);
-  assert.equal(s.events[0].priority, "Высокий");
+  assert.equal(s.events[0].priority, "Обычный");
   assert.equal(stats(s, "phone").freq, null);
   s.step(120, {}, false);
   assert.equal(stats(s, "phone").freq, 60);

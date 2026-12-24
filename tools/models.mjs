@@ -16,6 +16,10 @@ for (const name of [
   );
 }
 const hashes = {
+  "pose_landmarker_lite.task":
+    "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+  "face_landmarker.task":
+    "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
   "model.json":
     "957721af760b24a1abc93ce5d42caf0cb7795723ab873d3791f5f42f5cb8c7ca",
   "group1-shard1of3.bin":
@@ -28,8 +32,14 @@ const hashes = {
     "0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb",
 };
 for (const [file, hash] of Object.entries(hashes)) {
-  const url =
-    file === "phone.tflite"
+  const url = file.endsWith(".task")
+    ? "https://storage.googleapis.com/mediapipe-models/" +
+      file.split("_lite")[0].split(".")[0] +
+      "/" +
+      file.split(".")[0] +
+      "/float16/1/" +
+      file
+    : file === "phone.tflite"
       ? "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
       : "https://tfhub.dev/google/tfjs-model/movenet/singlepose/thunder/4/" +
         file +

@@ -10,3 +10,6 @@ public/sample.*
 *.webm
 .env*
 __pycache__/
+
+*.poses.json
+*.gray.json

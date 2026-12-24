@@ -1,4 +1,20 @@
+export const streamRules = {
+  burst: [0, 0.65],
+  reach: [0, 0.65],
+  drop: [0, 0.8],
+  still: [3, 0.35],
+  bend: [2, 0.35],
+  closed: [0.8, 0.3],
+  mouth: [1.5, 0.3],
+};
 export const kinds = {
+  burst: ["Всплеск движения", "#0c9485"],
+  reach: ["Взмах рядом с человеком", "#de5427"],
+  drop: ["Резкое снижение корпуса", "#da3459"],
+  still: ["Неподвижность в наклоне", "#7947cc"],
+  bend: ["Длительный наклон", "#1673d1"],
+  closed: ["Долгое закрытие глаз", "#7854d6"],
+  mouth: ["Рот долго открыт", "#007e86"],
   phone: ["Телефон у руки", "#365dfa"],
   gesture: ["Рука у лица", "#7a50da"],
   fall: ["Возможное падение", "#d83958"],
@@ -14,8 +30,8 @@ export const classes = [
   "Телефон",
   "Падение",
   "Приём пищи",
-  "Применение силы",
-  "Агрессивное поведение",
+  "Резкое движение",
+  "Активная жестикуляция",
 ];
 export const clock = (s) =>
   [Math.floor(s / 3600), Math.floor(s / 60) % 60, Math.floor(s) % 60]
@@ -83,7 +99,7 @@ export function signals(p, boxes, cls, minScore) {
 export class Session {
   constructor(config) {
     this.config = config;
-    if (config.bridge !== false)
+    if (config.bridge !== false && (!config.scene || config.scene === "solo"))
       Object.defineProperty(this, "baseline", {
         value: new Session({ ...config, bridge: false }),
       });
@@ -93,9 +109,12 @@ export class Session {
     this.time = 0;
     this.samples = 0;
     this.seen = 0;
+    this.intervals = [];
+    this.paired = 0;
+    this.closedTime = 0;
     this.hits = {};
   }
-  step(t, found, person) {
+  step(t, found, person, pair = false) {
     if (t < this.time) return;
     if (this.baseline) {
       this.baseline.step(t, found, person);
@@ -103,10 +122,51 @@ export class Session {
         (e) => e.k === "phone",
       ).length;
     }
-    if (person) this.seen += Math.min(0.5, t - this.time);
+    const dt = t - this.time;
+    if (
+      dt <= (this.config.scene === "desk" ? 0.3 : 0.35) &&
+      this.wasSeen &&
+      person
+    )
+      this.seen += dt;
+    if (dt <= 0.35 && pair && this.wasPair) this.paired += dt;
+    if (dt <= 0.3 && this.wasClosed && found.closed) this.closedTime += dt;
+    if (this.config.scene === "desk" || this.config.scene === "site") {
+      const usable =
+        dt <= (this.config.scene === "desk" ? 0.3 : 0.35) &&
+        this.wasSeen &&
+        person;
+      for (let x = this.time; x < t;) {
+        const idx = Math.floor(x / 30),
+          end = Math.min(t, (idx + 1) * 30);
+        const row = (this.intervals[idx] ??= {
+          start: idx * 30,
+          seen: 0,
+          paired: 0,
+          closed: 0,
+        });
+        if (usable) {
+          row.seen += end - x;
+          if (this.wasPair && pair) row.paired += end - x;
+          if (this.wasClosed && found.closed) row.closed += end - x;
+        }
+        x = end;
+      }
+    }
+    this.wasSeen = person;
+    this.wasPair = pair;
+    this.wasClosed = !!found.closed;
     this.time = t;
     this.samples++;
     for (const [k, s] of Object.entries(this.pending)) {
+      if (streamRules[k]) {
+        if (
+          t - s.last > streamRules[k][1] ||
+          (streamRules[k][0] > 0 && !found[k])
+        )
+          delete this.pending[k];
+        continue;
+      }
       // Preserve continuity only for an already observed phone plus a sustained face gesture.
       // Do not extend the end timestamp unless the phone becomes visible again.
       if (
@@ -125,24 +185,30 @@ export class Session {
     }
     for (const [k, item] of Object.entries(found)) {
       this.hits[k] = (this.hits[k] || 0) + 1;
-      const s = (this.pending[k] ??= { start: t, last: t, n: 0, peak: 0 });
-      if (!s.event && t - s.last > 0.65) {
+      const s = (this.pending[k] ??= {
+        start: item.start ?? t,
+        last: t,
+        n: 0,
+        peak: 0,
+      });
+      if (!streamRules[k] && !s.event && t - s.last > 0.65) {
         s.start = t;
         s.n = 0;
         s.peak = 0;
       }
-      if (s.event && t - s.last > this.config.gap) {
+      if (k === "phone" && s.event && t - s.last > this.config.gap) {
         s.event.bridged = true;
         s.event.why = "Телефон до и после жеста у лица";
       }
       s.n++;
       s.last = t;
       s.hold = t;
-      s.peak = Math.max(s.peak, item.score);
+      s.peak = item.score == null ? null : Math.max(s.peak, item.score);
       if (
         !s.event &&
-        s.n >= 2 &&
-        t - s.start >= (k === "fall" ? 0.15 : this.config.dwell)
+        (s.n >= 2 || (streamRules[k]?.[0] === 0 && item.start < t)) &&
+        t - s.start >=
+          (streamRules[k]?.[0] ?? (k === "fall" ? 0.15 : this.config.dwell))
       ) {
         s.event = {
           id: this.events.length + 1,
@@ -152,9 +218,9 @@ export class Session {
           why: item.why,
           status: "pending",
           zone: this.config.zone,
+          sequence: !!item.sequence,
           priority:
-            k === "fall" ||
-            (k === "phone" && this.config.zone === "Зона ограничения")
+            ["fall", "drop"].includes(k) || item.sequence
               ? "Высокий"
               : "Обычный",
         };
@@ -183,7 +249,7 @@ export function csv(s) {
     [
       "№",
       "Действие",
-      "Зона",
+      "Сценарий",
       "Начало, с",
       "Конец, с",
       "Сигнал, с",
@@ -200,7 +266,7 @@ export function csv(s) {
       e.end.toFixed(2),
       e.detected.toFixed(2),
       (e.end - e.start).toFixed(2),
-      e.score.toFixed(3),
+      e.score?.toFixed(3) ?? "",
       status[e.status],
       e.why,
     ]),
@@ -213,4 +279,48 @@ export function csv(s) {
       )
       .join("\r\n")
   );
+}
+
+export function periods(s) {
+  return (s.intervals || []).map((row) => {
+    const end = Math.min(s.time, row.start + 30);
+    const events = s.events.filter(
+      (e) =>
+        e.status !== "rejected" &&
+        e.detected >= row.start &&
+        (e.detected < end || (end === s.time && e.detected === end)),
+    );
+    return {
+      ...row,
+      end,
+      share: row.seen >= 10 ? row.closed / row.seen : null,
+      events: events.length,
+    };
+  });
+}
+export function csvPeriods(s) {
+  const desk = s.config.scene === "desk";
+  const rows = [
+    [
+      "Начало, с",
+      "Конец, с",
+      "Видимость, с",
+      desk ? "Глаза прикрыты, с" : "Две позы, с",
+      desk ? "Доля прикрытия, %" : "Две позы, % времени",
+      "Сигналы без отклонённых",
+    ],
+    ...periods(s).map((r) => [
+      r.start,
+      r.end.toFixed(2),
+      r.seen.toFixed(2),
+      (desk ? r.closed : r.paired).toFixed(2),
+      desk
+        ? r.share == null
+          ? ""
+          : (r.share * 100).toFixed(1)
+        : ((100 * r.paired) / (r.end - r.start)).toFixed(1),
+      r.events,
+    ]),
+  ];
+  return "\uFEFF" + rows.map((row) => row.join(";")).join("\r\n");
 }

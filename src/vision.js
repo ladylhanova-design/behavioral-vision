@@ -1,11 +1,34 @@
 import * as tf from "@tensorflow/tfjs";
-import { ObjectDetector, FilesetResolver } from "@mediapipe/tasks-vision";
+import { makeMotion, makeSite, makeDesk, posePoints } from "./behavior.js";
+import {
+  FaceLandmarker,
+  PoseLandmarker,
+  ObjectDetector,
+  FilesetResolver,
+} from "@mediapipe/tasks-vision";
 import { classify } from "./lstm";
 import { signals } from "./core";
 import { setWasmPaths } from "@tensorflow/tfjs-backend-wasm";
 setWasmPaths("/wasm/");
 let pose, phone, weights;
-export async function load() {
+let site, desk;
+export async function load(scene) {
+  if (scene === "site" || scene === "desk") {
+    const files = await FilesetResolver.forVisionTasks("/wasm");
+    if (scene === "site")
+      site ??= await PoseLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: "/models/pose_landmarker_lite.task" },
+        numPoses: 2,
+        runningMode: "IMAGE",
+      });
+    else
+      desk ??= await FaceLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: "/models/face_landmarker.task" },
+        numFaces: 2,
+        runningMode: "IMAGE",
+      });
+    return null;
+  }
   if (!pose) {
     await tf.setBackend("wasm");
     await tf.ready();
@@ -28,6 +51,14 @@ export async function load() {
   return !!weights;
 }
 export function createAnalyzer() {
+  const field = makeSite(),
+    operator = makeDesk(),
+    motion = makeMotion(),
+    small = document.createElement("canvas");
+  small.width = 96;
+  small.height = 54;
+  const sc = small.getContext("2d", { willReadFrequently: true });
+  sc.imageSmoothingQuality = "high";
   let seq = [],
     counter = 0,
     cls,
@@ -41,6 +72,24 @@ export function createAnalyzer() {
     const w = (cv.width = Math.min(800, v.videoWidth)),
       h = (cv.height = Math.round((v.videoHeight * w) / v.videoWidth));
     ctx.drawImage(v, 0, 0, w, h);
+    if (config.scene === "site") {
+      const result = field(
+        site.detect(cv).landmarks.map((a) => posePoints(a, w, h)),
+        t,
+      );
+      sc.drawImage(cv, 0, 0, 96, 54);
+      const rgb = sc.getImageData(0, 0, 96, 54).data;
+      const gray = Uint8Array.from({ length: 96 * 54 }, (_, i) =>
+        Math.round(
+          0.299 * rgb[i * 4] + 0.587 * rgb[i * 4 + 1] + 0.114 * rgb[i * 4 + 2],
+        ),
+      );
+      const burst = motion(gray, t, result.person);
+      if (burst) result.found.burst = burst;
+      return { w, h, ...result };
+    }
+    if (config.scene === "desk")
+      return { w, h, ...operator(desk.detect(cv).faceLandmarks, t, w, h) };
     const size = Math.max(w, h),
       dx = Math.floor((size - w) / 2),
       dy = Math.floor((size - h) / 2);
@@ -90,27 +139,23 @@ export function createAnalyzer() {
           const cc = roi.getContext("2d");
           cc.filter = "brightness(145%)";
           cc.drawImage(cv, x, y, size, size, 0, 0, size, size);
-          boxes = phone
-            .detect(roi)
-            .detections.map((d) => ({
-              x: x + d.boundingBox.originX,
-              y: y + d.boundingBox.originY,
-              w: d.boundingBox.width,
-              h: d.boundingBox.height,
-              score: d.categories[0].score,
-            }));
-        }
-      }
-      if (!boxes.length && person && t - lastFull > 0.5) {
-        boxes = phone
-          .detect(cv)
-          .detections.map((d) => ({
-            x: d.boundingBox.originX,
-            y: d.boundingBox.originY,
+          boxes = phone.detect(roi).detections.map((d) => ({
+            x: x + d.boundingBox.originX,
+            y: y + d.boundingBox.originY,
             w: d.boundingBox.width,
             h: d.boundingBox.height,
             score: d.categories[0].score,
           }));
+        }
+      }
+      if (!boxes.length && person && t - lastFull > 0.5) {
+        boxes = phone.detect(cv).detections.map((d) => ({
+          x: d.boundingBox.originX,
+          y: d.boundingBox.originY,
+          w: d.boundingBox.width,
+          h: d.boundingBox.height,
+          score: d.categories[0].score,
+        }));
         lastFull = t;
       }
       lastBox = t;
@@ -148,9 +193,36 @@ export function draw(canvas, f, show) {
   const c = canvas.getContext("2d");
   canvas.width = f.w;
   canvas.height = f.h;
-  if (!show || !f.person) return;
+  if (!show) return;
+  if (f.markers) {
+    c.fillStyle = "#5dffe0";
+    for (const a of f.markers) {
+      c.beginPath();
+      c.arc(a.x, a.y, 2, 0, Math.PI * 2);
+      c.fill();
+    }
+    return;
+  }
+  if (!f.person) return;
+  if (f.people) {
+    f.people.forEach((p, i) => skeleton(c, p, i ? "#8cbcff" : "#58ffe2"));
+    return;
+  }
+  skeleton(c, f.p, "#58ffe2");
+  for (const b of f.boxes) {
+    c.strokeStyle = "#ffd957";
+    c.strokeRect(b.x, b.y, b.w, b.h);
+    c.fillStyle = "#ffd957";
+    c.fillRect(b.x, b.y - 19, 103, 19);
+    c.fillStyle = "#172230";
+    c.font = "bold 12px Arial";
+    c.fillText("Телефон " + Math.round(100 * b.score) + "%", b.x + 4, b.y - 5);
+  }
+}
+
+function skeleton(c, p, color) {
   c.lineWidth = 2;
-  c.strokeStyle = "#58ffe2";
+  c.strokeStyle = color;
   for (const [i, j] of [
     [5, 6],
     [5, 7],
@@ -165,28 +237,19 @@ export function draw(canvas, f, show) {
     [12, 14],
     [14, 16],
   ]) {
-    const a = f.p[i],
-      b = f.p[j];
+    const a = p[i],
+      b = p[j];
     if (Math.min(a.q, b.q) < 0.22) continue;
     c.beginPath();
     c.moveTo(a.x, a.y);
     c.lineTo(b.x, b.y);
     c.stroke();
   }
-  for (const a of f.p.filter((a) => a.q > 0.22)) {
+  for (const a of p.filter((a) => a.q > 0.22)) {
     c.fillStyle = "#fff";
     c.beginPath();
     c.arc(a.x, a.y, 3, 0, 2 * Math.PI);
     c.fill();
     c.stroke();
-  }
-  for (const b of f.boxes) {
-    c.strokeStyle = "#ffd957";
-    c.strokeRect(b.x, b.y, b.w, b.h);
-    c.fillStyle = "#ffd957";
-    c.fillRect(b.x, b.y - 19, 103, 19);
-    c.fillStyle = "#172230";
-    c.font = "bold 12px Arial";
-    c.fillText("Телефон " + Math.round(100 * b.score) + "%", b.x + 4, b.y - 5);
   }
 }
