@@ -1,4 +1,8 @@
-import { makeMotion, makeSite } from "../src/behavior.js";
+import {
+  addMotionEvidence,
+  makeMotion,
+  makeBodyAnalyzer,
+} from "../src/behavior.js";
 import { Session } from "../src/core.js";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -17,18 +21,21 @@ for (const file of readdirSync(dir).sort()) {
     continue;
   const key = match[1],
     motion = makeMotion();
-  const gray =
-    process.argv[5] === "burst"
-      ? JSON.parse(readFileSync(join(dir, file + ".gray.json")))
-      : null;
+  const gray = ["burst", "conflict"].includes(process.argv[5])
+    ? JSON.parse(readFileSync(join(dir, file + ".gray.json")))
+    : null;
   const frames = JSON.parse(readFileSync(join(dir, file)));
-  const s = new Session({ scene: "site", zone: "Площадка" }),
-    analyze = makeSite();
+  const s = new Session({ scene: "all" }),
+    analyze = makeBodyAnalyzer();
   frames.forEach((frame, i) => {
     const a = analyze(frame, i / 10);
     if (gray) {
-      const burst = motion(gray[i], i / 10, a.person);
-      if (burst) a.found.burst = burst;
+      const burst = motion(
+        gray[i],
+        i / 10,
+        a.person || frame.some((p) => p[5].q > 0.45 && p[6].q > 0.45),
+      );
+      addMotionEvidence(a, burst, i / 10);
     }
     s.step(i / 10, a.found, a.person, a.pair);
   });

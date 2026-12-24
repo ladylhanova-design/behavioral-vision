@@ -22,5 +22,5 @@ if __name__=='__main__':
     with open(sys.argv[1],encoding='utf-8-sig') as file:
         truth=[(float(r['start']),float(r['end'])) for r in csv.DictReader(file)]
     with open(sys.argv[2],encoding='utf-8-sig') as file:
-        detected=[(float(r['Начало, с']),float(r['Конец, с'])) for r in csv.DictReader(file,delimiter=';') if r['Действие']=='Телефон у руки']
+        detected=[(float(r['Начало, с']),float(r['Конец, с'])) for r in csv.DictReader(file,delimiter=';') if r.get('Событие', r.get('Действие'))=='Телефон у руки']
     print(json.dumps(compare(truth,detected,float(sys.argv[3])),indent=2))

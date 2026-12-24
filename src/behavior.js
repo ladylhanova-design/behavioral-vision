@@ -1,59 +1,82 @@
 import { distance as dist, mid } from "./core.js";
-// Groups are filters on the same timeline. Older archives retain their original scope.
+// Filters share one observation stream. No scene selection or person identity.
 export const groups = [
   {
-    id: "attention",
-    title: "Признаки возможной сонливости",
-    hint: "Движения век и признаки зевоты",
-    keys: ["closed", "mouth"],
-  },
-  {
-    id: "posture",
-    title: "Изменения позы",
-    hint: "Наклоны, неподвижность и падения",
-    keys: ["drop", "still", "bend", "fall"],
-  },
-  {
-    id: "activity",
-    title: "Двигательная активность",
-    hint: "Резкие движения и жестикуляция",
-    keys: ["burst", "force", "motion"],
+    id: "risk",
+    title: "Падение или неподвижность",
+    hint: "Резкий наклон или длительная пауза",
+    keys: ["drop", "fall", "still"],
   },
   {
     id: "interaction",
-    title: "Взаимодействие людей",
-    hint: "Движения рук вблизи другого человека",
-    keys: ["reach"],
+    title: "Возможный конфликт",
+    hint: "Сближение и резкие взмахи рук",
+    keys: ["conflict"],
+  },
+  {
+    id: "attention",
+    title: "Признаки утомления",
+    hint: "Долгое прикрытие век или зевота",
+    keys: ["closed", "mouth"],
+  },
+  {
+    id: "activity",
+    title: "Резкие движения",
+    hint: "Взмахи, рывки и всплески активности",
+    keys: ["burst", "reach", "force", "motion"],
+  },
+  {
+    id: "device",
+    title: "Телефон у руки",
+    hint: "Телефон виден рядом с кистью",
+    keys: ["phone"],
   },
   {
     id: "actions",
-    title: "Повседневные действия",
-    hint: "Телефон, жесты у лица и приём пищи",
-    keys: ["phone", "gesture", "drink", "eat", "posePhone"],
+    title: "Другие действия",
+    hint: "Наклоны, жесты и приём пищи",
+    keys: ["bend", "gesture", "drink", "eat", "posePhone"],
   },
 ];
-export const scopes = {
-  all: groups.flatMap((g) => g.keys),
-  desk: ["closed", "mouth"],
-  site: ["reach", "burst", "drop", "still", "bend"],
-  solo: [
-    "phone",
-    "gesture",
-    "fall",
-    "drink",
-    "eat",
-    "force",
-    "motion",
-    "posePhone",
-  ],
-};
-export function cameraState(poses, faces) {
-  const multiple = poses.length > 1 || faces.length > 1;
-  return {
-    multiple,
-    faceInput: multiple ? [] : faces,
-    postureInput: faces.length > 1 && poses.length < 2 ? [] : poses,
+export const keys = groups.flatMap((g) => g.keys);
+
+// Short-lived spatial association. Only unambiguous mutual neighbours inherit history.
+export function makeTracks(prefix, limit = 0.35) {
+  let old = [],
+    next = 0,
+    last = -Infinity;
+  return (now, t) => {
+    if (t - last > limit || t <= last) old = [];
+    last = t;
+    const nearest = (a, list) => {
+      const candidates = list
+        .map((b) => ({ b, cost: dist(a.center, b.center) / a.size }))
+        .filter(
+          ({ b, cost }) =>
+            cost <= 0.85 && Math.abs(b.size / a.size - 1) <= 0.38,
+        )
+        .sort((a, b) => a.cost - b.cost);
+      if (
+        candidates.length > 1 &&
+        candidates[1].cost - candidates[0].cost < 0.25
+      )
+        return;
+      return candidates[0]?.b;
+    };
+    for (const a of now) {
+      const b = nearest(a, old);
+      a.state = b && nearest(b, now) === a ? b.state : { id: prefix + ++next };
+    }
+    old = now;
+    return now;
   };
+}
+export function mergeEvidence(target, found, id) {
+  for (const [k, item] of Object.entries(found)) {
+    const entry = id ? { ...item, track: id } : item;
+    target[k] = target[k] ? [target[k], entry].flat() : entry;
+  }
+  return target;
 }
 export function posePoints(a, w, h) {
   return [0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28].map(
@@ -116,35 +139,79 @@ function fastReach(a, b, prev, dt) {
   }
   return false;
 }
-export function makeSite() {
+export function makeBodyAnalyzer() {
   let old = [],
     last = -1,
-    history = [],
-    lowered = -Infinity,
-    anchor;
+    closeMotion = -Infinity,
+    approach = -Infinity,
+    previousReach = -Infinity,
+    previousHit = -Infinity;
+  const tracks = makeTracks("body");
   return (poses, t) => {
-    const now = poses.map(body).filter(Boolean),
+    const now = tracks(poses.map(body).filter(Boolean), t),
       dt = t - last,
       found = {};
     const matched = dt > 0 && dt <= 0.35 && associate(now, old);
-    if (!matched || now.length !== 1 || poses.length !== 1) {
-      history = [];
-      anchor = null;
-      lowered = -Infinity;
+    if (now.length === 2 && matched) {
+      // Fast arm motion near the other upper body while the rest of the image moves.
+      const close = now.some((a, i) => {
+        const b = now[1 - i];
+        return [7, 8, 9, 10].some((j) => {
+          const current = a.p[j],
+            prev = matched[i].p[j];
+          if (Math.min(current.q, prev.q) < 0.5) return false;
+          const speed =
+            Math.hypot(
+              current.x - prev.x - a.shoulder.x + matched[i].shoulder.x,
+              current.y - prev.y - a.shoulder.y + matched[i].shoulder.y,
+            ) /
+            (a.size * dt);
+          return (
+            speed > 2 &&
+            Math.min(dist(current, b.shoulder), dist(current, b.center)) <
+              0.9 * b.size
+          );
+        });
+      });
+      if (close) closeMotion = t;
+      const gap = dist(now[0].center, now[1].center);
+      const before = dist(matched[0].center, matched[1].center);
+      const size = (now[0].size + now[1].size) / 2;
+      const lateral =
+        Math.abs(matched[0].center.x - matched[1].center.x) -
+        Math.abs(now[0].center.x - now[1].center.x);
+      if (
+        gap < 1.6 * size &&
+        Math.min(lateral, before - gap) / (size * dt) > 1.2
+      )
+        approach = t;
     }
     if (now.length === 2 && matched) {
       if (now.some((a, i) => fastReach(a, now[1 - i], matched[i], dt))) {
         found.reach = {
           start: last,
-          why: "Кисть быстро приблизилась к голове или корпусу второго участника в кадре",
+          why: "Кисть быстро приблизилась к голове или корпусу другого человека",
         };
+        if (t - previousHit >= 0.4) {
+          if (t - previousReach <= 2)
+            found.conflict = {
+              start: previousReach,
+              why: "За 2 с замечено несколько взмахов рядом с другим человеком",
+            };
+          previousReach = t;
+        }
+        previousHit = t;
       }
+    } else {
+      previousReach = -Infinity;
+      previousHit = -Infinity;
     }
-    if (now.length === 1 && poses.length === 1) {
-      const a = now[0];
+    for (const a of now) {
+      let { history = [], anchor, lowered = -Infinity } = a.state;
+      const local = {};
       history = history.filter((b) => t - b.t <= 1);
       if (a.tilt > 50)
-        found.bend = {
+        local.bend = {
           why: "Корпус отклонён от вертикали больше чем на 50° в плоскости кадра",
         };
       const from = history.find(
@@ -157,7 +224,7 @@ export function makeSite() {
       if (a.tilt < 50) lowered = -Infinity;
       if (from) lowered = t;
       if (from)
-        found.drop = {
+        local.drop = {
           start: from.t,
           why: "Плечи и таз быстро опустились, корпус приблизился к горизонтали",
         };
@@ -167,20 +234,30 @@ export function makeSite() {
         Math.max(dist(a.shoulder, anchor.shoulder), dist(a.hip, anchor.hip)) >
           0.16 * a.size
       )
-        anchor = a;
+        anchor = { hip: a.hip, shoulder: a.shoulder };
       else
-        found.still = {
+        local.still = {
           sequence: t - lowered <= 5,
           why:
             t - lowered <= 5
               ? "После быстрого снижения корпуса плечи и таз почти не смещались не менее 3 с"
               : "При наклоне от 65° плечи и таз почти не смещаются в кадре",
         };
-      history.push({ ...a, t });
+      mergeEvidence(found, local, a.state.id);
+      Object.assign(a.state, { history, anchor, lowered });
+      history.push({
+        tilt: a.tilt,
+        shoulder: a.shoulder,
+        hip: a.hip,
+        size: a.size,
+        t,
+      });
     }
     old = now;
     last = t;
     return {
+      closeMotion,
+      approach,
       people: now.map((a) => a.p),
       person: now.length > 0,
       found,
@@ -197,22 +274,13 @@ export function makeSite() {
   };
 }
 // All ratios use image pixels. No image, facial geometry or reference value is archived.
-export function makeDesk() {
+function calibrateFace() {
   let lastUsable = -Infinity,
     samples = [],
-    base,
-    last = -1;
-  return (faces, t, w, h) => {
-    const dt = t - last;
-    last = t;
-    if (t - lastUsable > 1.5 || faces.length > 1) base = undefined;
-    const empty = (detail) => {
-      if (!base) samples = [];
-      return { person: false, found: {}, detail };
-    };
-    if (faces.length !== 1)
-      return empty(faces.length ? "В кадре несколько лиц" : "Лицо не видно");
-    const p = faces[0].map((a) => ({ x: a.x * w, y: a.y * h }));
+    base;
+  return (landmarks, t, w, h) => {
+    if (t - lastUsable > 1.5) base = undefined;
+    const p = landmarks.map((a) => ({ x: a.x * w, y: a.y * h }));
     const d = (i, j) => dist(p[i], p[j]),
       span = d(33, 263);
     if (
@@ -221,7 +289,11 @@ export function makeDesk() {
       Math.abs(d(1, 33) - d(1, 263)) > 0.22 * span ||
       Math.abs(p[33].y - p[263].y) > 0.25 * span
     )
-      return empty("Посмотрите прямо, ближе к камере");
+      return {
+        person: false,
+        found: {},
+        detail: "Для измерения нужен чёткий вид лица",
+      };
     lastUsable = t;
     const l = (d(159, 145) + d(158, 153)) / (2 * d(33, 133)),
       r = (d(386, 374) + d(385, 380)) / (2 * d(362, 263));
@@ -230,9 +302,11 @@ export function makeDesk() {
     ].map((i) => p[i]);
     const found = {};
     if (!base) {
-      if (dt > 0.3 || Math.min(l, r) < 0.13) samples = [];
-      if (Math.min(l, r) >= 0.13) samples.push({ t, l, r });
-      if (samples.length >= 10 && t - samples[0].t >= 2) {
+      // Blinks are not reference samples. A brief blink should not erase valid calibration.
+      if (samples.length && t - samples.at(-1).t > 0.5) samples = [];
+      const open = Math.min(l, r) >= 0.13;
+      if (open) samples.push({ t, l, r });
+      if (open && samples.length >= 10 && t - samples[0].t >= 2) {
         const median = (k) =>
           samples.map((x) => x[k]).sort((a, b) => a - b)[
             Math.floor(samples.length / 2)
@@ -264,6 +338,43 @@ export function makeDesk() {
         Math.round(50 * (l / base[0] + r / base[1])) +
         "% от исходного",
     };
+  };
+}
+
+export function makeFaceAnalyzer() {
+  const tracks = makeTracks("face", 0.65);
+  return (faces, t, w, h) => {
+    const now = faces.length
+      ? tracks(
+          faces.map((landmarks) => {
+            const point = (i) => ({
+              x: landmarks[i].x * w,
+              y: landmarks[i].y * h,
+            });
+            return {
+              landmarks,
+              center: mid(point(33), point(263)),
+              size: Math.max(1, dist(point(33), point(263))),
+            };
+          }),
+          t,
+        )
+      : [];
+    const result = {
+      markers: [],
+      person: false,
+      found: {},
+      detail: "Лицо не видно",
+    };
+    for (const a of now) {
+      const measure = (a.state.measure ??= calibrateFace());
+      const f = measure(a.landmarks, t, w, h);
+      mergeEvidence(result.found, f.found, a.state.id);
+      if (!result.person) result.detail = f.detail;
+      result.person ||= f.person;
+      if (f.markers) result.markers.push(...f.markers);
+    }
+    return result;
   };
 }
 
@@ -302,4 +413,22 @@ export function makeMotion() {
         why: "Заметное движение в кадре при видимом человеке или сразу после потери позы",
       };
   };
+}
+
+// A rapid approach may immediately occlude one pose. Keep its timestamp briefly.
+export function addMotionEvidence(frame, burst, t) {
+  if (!burst) return;
+  frame.found.burst = burst;
+  if (!frame.found.conflict && t - frame.closeMotion <= 0.5) {
+    frame.found.conflict = {
+      start: Math.min(burst.start, frame.closeMotion),
+      why: "Резкое движение руки у корпуса другого человека совпало со всплеском активности",
+    };
+  }
+  if (!frame.found.conflict && t - frame.approach <= 0.5) {
+    frame.found.conflict = {
+      start: Math.min(burst.start, frame.approach),
+      why: "Два человека резко сблизились на фоне интенсивного движения",
+    };
+  }
 }

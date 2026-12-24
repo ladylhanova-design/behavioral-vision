@@ -1,9 +1,11 @@
 import * as tf from "@tensorflow/tfjs";
 import {
-  cameraState,
+  addMotionEvidence,
+  makeTracks,
+  mergeEvidence,
   makeMotion,
-  makeSite,
-  makeDesk,
+  makeBodyAnalyzer,
+  makeFaceAnalyzer,
   posePoints,
 } from "./behavior.js";
 import {
@@ -13,20 +15,20 @@ import {
   FilesetResolver,
 } from "@mediapipe/tasks-vision";
 import { classify } from "./lstm";
-import { signals } from "./core";
+import { signals, mid, distance } from "./core";
 import { setWasmPaths } from "@tensorflow/tfjs-backend-wasm";
 setWasmPaths("/wasm/");
 let pose, phone, weights;
-let site, desk;
+let bodyDetector, faceDetector;
 export async function load() {
   const files = await FilesetResolver.forVisionTasks("/wasm");
 
-  site ??= await PoseLandmarker.createFromOptions(files, {
+  bodyDetector ??= await PoseLandmarker.createFromOptions(files, {
     baseOptions: { modelAssetPath: "/models/pose_landmarker_lite.task" },
     numPoses: 2,
     runningMode: "IMAGE",
   });
-  desk ??= await FaceLandmarker.createFromOptions(files, {
+  faceDetector ??= await FaceLandmarker.createFromOptions(files, {
     baseOptions: { modelAssetPath: "/models/face_landmarker.task" },
     numFaces: 2,
     runningMode: "IMAGE",
@@ -50,47 +52,33 @@ export async function load() {
   return !!weights;
 }
 export function createAnalyzer() {
-  const field = makeSite(),
+  const field = makeBodyAnalyzer(),
     motion = makeMotion(),
     small = document.createElement("canvas");
   small.width = 96;
   small.height = 54;
   const sc = small.getContext("2d", { willReadFrequently: true });
   sc.imageSmoothingQuality = "high";
-  let operator = makeDesk(),
-    seq = [],
-    counter = 0,
-    cls,
-    boxes = [],
-    last = -1,
+  const operator = makeFaceAnalyzer(),
+    tracks = makeTracks("arms", 0.55);
+  let boxes = [],
     lastBox = -1,
-    lastFull = -1;
+    lastFull = -1,
+    handIndex = 0;
   const cv = document.createElement("canvas"),
     ctx = cv.getContext("2d", { willReadFrequently: true });
   return function analyze(v, t, config) {
     const w = (cv.width = Math.min(800, v.videoWidth)),
       h = (cv.height = Math.round((v.videoHeight * w) / v.videoWidth));
     ctx.drawImage(v, 0, 0, w, h);
-    const poses = site.detect(cv).landmarks.map((a) => posePoints(a, w, h));
-    const faces = poses.length > 1 ? [] : desk.detect(cv).faceLandmarks;
-    const { multiple, faceInput, postureInput } = cameraState(poses, faces);
-    const result = field(postureInput, t);
-    if (multiple) operator = makeDesk();
-    const face = operator(faceInput, t, w, h);
-    const out = {
-      ...result,
-      w,
-      h,
-      multiple,
-      face: face.person,
-      markers: face.markers,
-      faceHint: multiple
-        ? "Для анализа мимики нужен один человек"
-        : face.detail,
-      boxes: [],
-      single: false,
-      found: { ...result.found, ...face.found },
-    };
+    const poses = bodyDetector
+      .detect(cv)
+      .landmarks.map((a) => posePoints(a, w, h));
+    const faces = faceDetector.detect(cv).faceLandmarks;
+    const face = operator(faces, t, w, h);
+    const result = field(poses, t);
+
+    const multiple = poses.length > 1 || faces.length > 1;
     sc.drawImage(cv, 0, 0, 96, 54);
     const rgb = sc.getImageData(0, 0, 96, 54).data;
     const gray = Uint8Array.from({ length: 96 * 54 }, (_, i) =>
@@ -98,44 +86,21 @@ export function createAnalyzer() {
         0.299 * rgb[i * 4] + 0.587 * rgb[i * 4 + 1] + 0.114 * rgb[i * 4 + 2],
       ),
     );
-    const burst = motion(gray, t, result.person);
-    if (burst) out.found.burst = burst;
-    if (multiple) {
-      seq = [];
-      counter = 0;
-      cls = null;
-      boxes = [];
-      lastBox = -1;
-      lastFull = -1;
-      return out;
-    }
-    const mp = poses[0];
-    const usable = (i) =>
-      mp &&
-      mp[i].q > 0.45 &&
-      mp[i].y >= 0 &&
-      mp[i].y < h &&
-      mp[i].x >= 0 &&
-      mp[i].x < w;
-    // Keep face sampling responsive on close-ups, where the legs and hands are outside the frame.
-    if (
-      face.markers &&
-      !usable(9) &&
-      !usable(10) &&
-      !usable(11) &&
-      !usable(12)
-    ) {
-      seq = [];
-      counter = 0;
-      cls = null;
-      boxes = [];
-      lastBox = -1;
-      lastFull = -1;
-      return out;
-    }
-    const needMoveNet = !face.markers || (usable(11) && usable(12));
-    let p = mp;
-    if (needMoveNet) {
+    const burst = motion(
+      gray,
+      t,
+      result.person || poses.some((p) => p[5].q > 0.45 && p[6].q > 0.45),
+    );
+    addMotionEvidence(result, burst, t);
+    const found = { ...result.found, ...face.found };
+    const usable = (p, i) =>
+      p[i].q > 0.22 && p[i].x >= 0 && p[i].x < w && p[i].y >= 0 && p[i].y < h;
+    const upper = (p) =>
+      [5, 6].some((i) => usable(p, i)) &&
+      [5, 6, 7, 8, 9, 10, 11, 12].filter((i) => usable(p, i)).length >= 3;
+    let candidates = poses.filter(upper);
+    // Recover a partial upper body when the full-body detector has no usable shoulders.
+    if (!candidates.length && !face.markers.length) {
       const size = Math.max(w, h),
         dx = Math.floor((size - w) / 2),
         dy = Math.floor((size - h) / 2);
@@ -151,26 +116,34 @@ export function createAnalyzer() {
           .expandDims();
         return pose.predict(a).dataSync();
       });
-      p = Array.from({ length: 17 }, (_, i) => ({
+      const p = Array.from({ length: 17 }, (_, i) => ({
         x: data[i * 3 + 1] * size - dx,
         y: data[i * 3] * size - dy,
         q: data[i * 3 + 2],
       }));
+      if (upper(p)) candidates = [p];
     }
-    const person = p.slice(5, 13).filter((a) => a.q > 0.22).length >= 3;
-    if (t - last > 0.6 || !person || !needMoveNet) {
-      seq = [];
-      cls = null;
-      counter = 0;
-    }
-    if (!person) {
+    const bodies = tracks(
+      candidates.map((p) => ({
+        p,
+        center: mid(p[5], p[6]),
+        size: Math.max(28, distance(p[5], p[6]), distance(p[0], p[5])),
+      })),
+      t,
+    );
+    const hands = bodies
+      .flatMap(({ p }) =>
+        [9, 10].filter((i) => usable(p, i)).map((i) => ({ hand: p[i], p })),
+      )
+      .sort((a, b) => b.hand.q - a.hand.q);
+    if (!hands.length) {
       boxes = [];
       lastBox = -1;
     }
-    if (t - lastBox >= 0.18 || lastBox < 0) {
+    if (hands.length && (lastBox < 0 || t - lastBox >= 0.18)) {
       boxes = [];
-      if (!boxes.length && person) {
-        const hand = [p[9], p[10]].sort((a, b) => b.q - a.q)[0];
+      {
+        const { hand, p } = hands[handIndex++ % hands.length];
         const size = Math.round(
           Math.min(
             w,
@@ -199,47 +172,89 @@ export function createAnalyzer() {
           }));
         }
       }
-      if (!boxes.length && person && t - lastFull > 0.5) {
-        boxes = phone.detect(cv).detections.map((d) => ({
-          x: d.boundingBox.originX,
-          y: d.boundingBox.originY,
-          w: d.boundingBox.width,
-          h: d.boundingBox.height,
-          score: d.categories[0].score,
-        }));
+      if ((!boxes.length || hands.length > 2) && t - lastFull > 0.5) {
+        boxes.push(
+          ...phone.detect(cv).detections.map((d) => ({
+            x: d.boundingBox.originX,
+            y: d.boundingBox.originY,
+            w: d.boundingBox.width,
+            h: d.boundingBox.height,
+            score: d.categories[0].score,
+          })),
+        );
         lastFull = t;
       }
       lastBox = t;
     }
-    if (
-      person &&
-      needMoveNet &&
-      p[11].q > 0.22 &&
-      p[12].q > 0.22 &&
-      p[5].q > 0.22 &&
-      p[6].q > 0.22
-    ) {
-      seq.push(p);
-      counter++;
-      if (seq.length > 20) seq.shift();
-      if (weights && seq.length === 20 && counter % 5 === 0)
-        cls = classify(seq, weights);
-    } else {
-      seq = [];
-      counter = 0;
-      cls = null;
+    // Each detection is attributed only to its closest visible wrist.
+    const nearest = boxes.map(
+      (box) =>
+        hands
+          .slice()
+          .sort(
+            (a, b) =>
+              distance(a.hand, { x: box.x + box.w / 2, y: box.y + box.h / 2 }) -
+              distance(b.hand, { x: box.x + box.w / 2, y: box.y + box.h / 2 }),
+          )[0]?.p,
+    );
+    let classReady = false;
+    for (const { p, state } of bodies) {
+      const sequence = (state.sequence ??= []);
+      if ([5, 6, 11, 12].every((i) => usable(p, i))) {
+        sequence.push(p);
+        if (sequence.length > 20) sequence.shift();
+        if (weights && sequence.length === 20) {
+          if (!state.cls || state.frames % 5 === 0)
+            state.cls = classify(sequence, weights);
+          state.frames = (state.frames ?? 0) + 1;
+          classReady = true;
+        }
+      } else {
+        state.sequence = [];
+        state.cls = null;
+        state.frames = 0;
+      }
+      const visible = p.map((pt, i) => (usable(p, i) ? pt : { ...pt, q: 0 }));
+      const local = signals(
+        visible,
+        boxes.filter((_, i) => nearest[i] === p),
+        state.cls,
+        config.threshold,
+      );
+      mergeEvidence(found, local, state.id);
     }
-    last = t;
+    const handsVisible = hands.length > 0;
     return {
-      ...out,
-      p: person && needMoveNet ? p : null,
+      ...result,
+      found,
+      w,
+      h,
       boxes,
-      cls,
-      single: person,
-      people: result.people.length ? result.people : person ? [p] : [],
-      found: {
-        ...out.found,
-        ...(person ? signals(p, boxes, cls, config.threshold) : {}),
+      markers: face.markers,
+      face: face.person,
+      faceHint: face.detail,
+      multiple,
+      single: handsVisible,
+      people: candidates.length ? candidates : result.people,
+      p: !multiple && candidates.length === 1 ? candidates[0] : null,
+      coverage: {
+        closed: face.person,
+        mouth: face.person,
+        drop: result.person,
+        bend: result.person,
+        still: result.person,
+        burst:
+          result.person || poses.some((p) => p[5].q > 0.45 && p[6].q > 0.45),
+        reach: result.pair,
+        conflict: result.pair,
+        phone: handsVisible,
+        gesture: handsVisible,
+        force: classReady,
+        motion: classReady,
+        drink: classReady,
+        eat: classReady,
+        fall: classReady,
+        posePhone: classReady,
       },
     };
   };

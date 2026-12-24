@@ -721,3 +721,43 @@ fieldset input {
     flex: auto;
   }
 }
+.reviewNow small {
+  margin-top: 5px;
+  color: #314969;
+  line-height: 1.45;
+}
+.reviewNow {
+  flex-wrap: wrap;
+}
+.reviewNow button {
+  background: white;
+  color: #1a4cdb;
+}
+.evidence {
+  min-width: 260px;
+  max-width: 430px;
+  white-space: normal;
+  line-height: 1.4;
+}
+.evidence small {
+  font-size: 12px;
+}
+.evidence .advice {
+  color: #2451a6;
+}
+.urgent {
+  color: #c12e47;
+  font-weight: 650;
+}
+.behavior.current {
+  background: #edf4ff;
+}
+.summary .result {
+  padding: 10px 12px;
+}
+.summary .result small {
+  font-size: 12px;
+}
+.behavior {
+  padding: 8px 0;
+}

@@ -1,6 +1,7 @@
 export const streamRules = {
   burst: [0, 0.65],
   reach: [0, 0.65],
+  conflict: [0, 2],
   drop: [0, 0.8],
   still: [3, 0.35],
   bend: [2, 0.35],
@@ -8,22 +9,46 @@ export const streamRules = {
   mouth: [1.5, 0.3],
 };
 export const kinds = {
-  burst: ["Всплеск двигательной активности", "#0c9485"],
-  reach: ["Взмах руки рядом с другим человеком", "#de5427"],
-  drop: ["Быстрое опускание корпуса", "#da3459"],
-  still: ["Неподвижность в наклоне", "#7947cc"],
+  conflict: ["Возможный конфликт", "#d45122"],
+  burst: ["Резкое движение в кадре", "#0c9485"],
+  reach: ["Взмах рядом с человеком", "#de5427"],
+  drop: ["Человек резко опустился", "#da3459"],
+  still: ["Человек замер в наклоне", "#7947cc"],
   bend: ["Длительный наклон", "#1673d1"],
-  closed: ["Продолжительное прикрытие век", "#7854d6"],
-  mouth: ["Возможная зевота", "#007e86"],
+  closed: ["Признак утомления · глаза прикрыты", "#7854d6"],
+  mouth: ["Признак утомления · возможная зевота", "#007e86"],
   phone: ["Телефон у руки", "#365dfa"],
   gesture: ["Рука у лица", "#7a50da"],
   fall: ["Возможное падение", "#d83958"],
   drink: ["Питьё", "#009a91"],
   eat: ["Приём пищи", "#ca7a12"],
-  force: ["Резкое движение", "#d54e24"],
+  force: ["Рывок корпуса или рук", "#d54e24"],
   motion: ["Активная жестикуляция", "#8f469d"],
-  posePhone: ["Жест с телефоном · LSTM", "#4584bd"],
+  posePhone: ["Жест, похожий на звонок", "#4584bd"],
 };
+export function eventTitle(e) {
+  return e.sequence ? "Неподвижность после резкого снижения" : kinds[e.k][0];
+}
+export function reviewHint(e) {
+  if (e.sequence || ["drop", "fall", "still"].includes(e.k))
+    return "Посмотрите, поднялся ли человек и нужна ли помощь.";
+  if (e.k === "conflict")
+    return "Проверьте, есть ли толчки или удары. Исключите совместную работу.";
+  if (e.k === "reach") return "Проверьте, передавали ли люди инструмент.";
+  if (e.k === "closed")
+    return "Проверьте, повторяется ли эпизод и не смотрит ли человек вниз.";
+  if (e.k === "mouth") return "Исключите разговор или смех.";
+  if (e.k === "burst")
+    return "Проверьте, двигался человек, техника или сама камера.";
+  if (e.k === "gesture") return "Проверьте, что человек поднёс к лицу.";
+  if (e.k === "phone" || e.k === "posePhone")
+    return "Отличите телефон от рации или инструмента.";
+  return "Сопоставьте движение с выполняемой работой.";
+}
+export function nextReview(events) {
+  const pending = events.filter((e) => e.status === "pending");
+  return pending.find((e) => e.priority === "Высокий") || pending.at(-1);
+}
 export const classes = [
   "Стоя",
   "Питьё",
@@ -98,17 +123,19 @@ export function signals(p, boxes, cls, minScore) {
 // Time is always source time. An episode is counted once after dwell, even across a short gap.
 export class Session {
   constructor(config) {
-    this.config = config;
-    if (
-      config.bridge !== false &&
-      (!config.scene || ["solo", "all"].includes(config.scene))
-    )
+    this.config = {
+      threshold: config.threshold,
+      dwell: config.dwell,
+      gap: config.gap,
+      bridge: config.bridge,
+    };
+    if (config.bridge !== false)
       Object.defineProperty(this, "baseline", {
         value: new Session({ ...config, bridge: false }),
       });
     this.baseCount = 0;
     this.events = [];
-    this.pending = {};
+    Object.defineProperty(this, "pending", { value: {} });
     this.time = 0;
     this.samples = 0;
     this.seen = 0;
@@ -120,15 +147,17 @@ export class Session {
     this.faceTime = 0;
     this.singleTime = 0;
     this.hits = {};
+    this.measured = {};
   }
   step(
     t,
     found,
     person,
     pair = false,
-    face = this.config.scene === "desk" && person,
+    face = false,
     single = person && !pair,
     multiple = pair,
+    coverage = {},
   ) {
     if (t < this.time) return;
     if (this.baseline) {
@@ -138,10 +167,7 @@ export class Session {
       ).length;
     }
     const dt = t - this.time;
-    const visible =
-      dt <= (this.config.scene === "desk" ? 0.3 : 0.35) &&
-      this.wasSeen &&
-      person;
+    const visible = dt <= 0.35 && this.wasSeen && person;
     const two = dt <= 0.35 && pair && this.wasPair;
     const one = dt <= 0.35 && single && this.wasSingle;
     const calibrated = dt <= 0.3 && face && this.wasFace;
@@ -149,12 +175,13 @@ export class Session {
     if (visible || one || calibrated) this.observed += dt;
     if (visible) this.seen += dt;
     if (two) this.paired += dt;
-    if (visible && !this.wasMultiple && !multiple) this.postureTime += dt;
-    this.wasMultiple = multiple;
+    if (visible) this.postureTime += dt;
+    for (const [k, ok] of Object.entries(coverage))
+      if (ok) this.measured[k] = true;
     if (one) this.singleTime += dt;
     if (calibrated) this.faceTime += dt;
     if (narrowed) this.closedTime += dt;
-    if (["all", "desk", "site"].includes(this.config.scene)) {
+    {
       for (let x = this.time; x < t;) {
         const idx = Math.floor(x / 30),
           end = Math.min(t, (idx + 1) * 30),
@@ -178,18 +205,24 @@ export class Session {
     this.wasSingle = single;
     this.wasFace = face;
     this.wasClosed = !!found.closed;
-    if (multiple)
-      for (const k of Object.keys(this.pending))
-        if (!streamRules[k]) delete this.pending[k];
+    const inputs = {};
+    for (const [k, values] of Object.entries(found)) {
+      this.hits[k] = (this.hits[k] || 0) + 1;
+      for (const item of [values].flat()) {
+        const key = k + "@" + (item.track || "");
+        inputs[key] = { k, item };
+      }
+    }
     this.time = t;
     this.samples++;
-    for (const [k, s] of Object.entries(this.pending)) {
+    for (const [key, s] of Object.entries(this.pending)) {
+      const [k, track] = key.split("@");
       if (streamRules[k]) {
         if (
           t - s.last > streamRules[k][1] ||
-          (streamRules[k][0] > 0 && !found[k])
+          (streamRules[k][0] > 0 && !inputs[key])
         )
-          delete this.pending[k];
+          delete this.pending[key];
         continue;
       }
       // Preserve continuity only for an already observed phone plus a sustained face gesture.
@@ -198,19 +231,18 @@ export class Session {
         k === "phone" &&
         s.event &&
         this.config.bridge !== false &&
-        found.gesture &&
+        inputs["gesture@" + track] &&
         t - s.last <= 12 &&
         t - (s.hold ?? s.last) <= this.config.gap
       ) {
         s.hold = t;
       }
       if (t - (s.hold ?? s.last) > this.config.gap || t - s.last > 12) {
-        delete this.pending[k];
+        delete this.pending[key];
       }
     }
-    for (const [k, item] of Object.entries(found)) {
-      this.hits[k] = (this.hits[k] || 0) + 1;
-      const s = (this.pending[k] ??= {
+    for (const [key, { k, item }] of Object.entries(inputs)) {
+      const s = (this.pending[key] ??= {
         start: item.start ?? t,
         last: t,
         n: 0,
@@ -242,10 +274,10 @@ export class Session {
           detected: t,
           why: item.why,
           status: "pending",
-          zone: this.config.zone,
+
           sequence: !!item.sequence,
           priority:
-            ["fall", "drop"].includes(k) || item.sequence
+            ["fall", "drop", "conflict"].includes(k) || item.sequence
               ? "Высокий"
               : "Обычный",
         };
@@ -273,8 +305,8 @@ export function csv(s) {
   const rows = [
     [
       "№",
-      "Действие",
-      "Сценарий",
+      "Событие",
+      "Приоритет",
       "Начало, с",
       "Конец, с",
       "Сигнал, с",
@@ -282,11 +314,12 @@ export function csv(s) {
       "Оценка",
       "Статус",
       "Основание",
+      "Что проверить",
     ],
     ...s.events.map((e) => [
       e.id,
-      kinds[e.k][0],
-      e.zone,
+      eventTitle(e),
+      e.priority,
       e.start.toFixed(2),
       e.end.toFixed(2),
       e.detected.toFixed(2),
@@ -294,6 +327,7 @@ export function csv(s) {
       e.score?.toFixed(3) ?? "",
       status[e.status],
       e.why,
+      reviewHint(e),
     ]),
   ];
   return (
@@ -329,55 +363,29 @@ export function periods(s) {
   });
 }
 export function csvPeriods(s) {
-  if (s.config.scene === "all") {
-    const rows = [
-      [
-        "Начало, с",
-        "Конец, с",
-        "Видимость позы, с",
-        "Две позы, с",
-        "Мимика после калибровки, с",
-        "Прикрытие век, с",
-        "Доля времени с прикрытыми веками, %",
-        "Длительное прикрытие век, эпизоды",
-        "Возможная зевота, эпизоды",
-        "Всего сигналов без отклонённых",
-      ],
-      ...periods(s).map((r) => [
-        r.start,
-        r.end.toFixed(2),
-        r.seen.toFixed(2),
-        r.paired.toFixed(2),
-        r.face.toFixed(2),
-        r.face ? r.closed.toFixed(2) : "",
-        r.share == null ? "" : (r.share * 100).toFixed(1),
-        r.face ? r.closures : "",
-        r.face ? r.yawns : "",
-        r.events,
-      ]),
-    ];
-    return "\uFEFF" + rows.map((row) => row.join(";")).join("\r\n");
-  }
-  const desk = s.config.scene === "desk";
   const rows = [
     [
       "Начало, с",
       "Конец, с",
-      "Видимость, с",
-      desk ? "Глаза прикрыты, с" : "Две позы, с",
-      desk ? "Доля прикрытия, %" : "Две позы, % времени",
-      "Сигналы без отклонённых",
+      "Видимость позы, с",
+      "Две позы, с",
+      "Мимика после калибровки, с",
+      "Прикрытие век, с",
+      "Доля времени с прикрытыми веками, %",
+      "Длительное прикрытие век, эпизоды",
+      "Возможная зевота, эпизоды",
+      "Всего сигналов без отклонённых",
     ],
     ...periods(s).map((r) => [
       r.start,
       r.end.toFixed(2),
       r.seen.toFixed(2),
-      (desk ? r.closed : r.paired).toFixed(2),
-      desk
-        ? r.share == null
-          ? ""
-          : (r.share * 100).toFixed(1)
-        : ((100 * r.paired) / (r.end - r.start)).toFixed(1),
+      r.paired.toFixed(2),
+      r.face.toFixed(2),
+      r.face ? r.closed.toFixed(2) : "",
+      r.share == null ? "" : (r.share * 100).toFixed(1),
+      r.face ? r.closures : "",
+      r.face ? r.yawns : "",
       r.events,
     ]),
   ];
